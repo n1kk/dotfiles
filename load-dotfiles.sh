@@ -1,20 +1,27 @@
 load-dotfiles() {
   emulate -L zsh                                  # keep working if a sourced file changes options
-  local start=${${1:-$PWD}:A} dir file            # :A = absolute path, symlinks resolved
-  local -aU dirs files                            # -U dedupes, so $HOME can't be sourced twice
+  local start=${${1:-$PWD}:A} home=${HOME:A} dir file   # :A = absolute path, symlinks resolved
+  local -aU dirs                                  # -U dedupes, so a dir can't be sourced twice
+  local -a files names
+  local dim='' off=''
+  if [[ -t 1 && -n $TERM && $TERM != dumb ]]; then   # colorize only when stdout is a real terminal
+    dim=$'\e[2;90m' off=$'\e[0m'    # 90 = bright black, i.e. grey
+  fi
 
   dir=$start
   while true; do
+    [[ $dir == $home ]] && break                  # stop at $HOME, it is loaded separately below
     dirs+=($dir)
     [[ $dir == / ]] && break
     dir=${dir:h}                                  # :h = parent directory
   done
-  [[ $start != ${HOME:A}(|/*) ]] && dirs+=(${HOME:A})   # (|/*) = $HOME itself, or anything under it
 
   # dirs=(${(Oa)dirs})                            # uncomment: root first, so nearest .dotfiles wins
-  for dir in $dirs; do files+=($dir/.dotfiles/*.sh(N-.D)); done   # N no-match ok, - follow symlinks, . files only, D include dotted names
-  for file in $files; do
-    echo "Sourcing: $file"
-    source $file
+  for dir in $dirs $home; do                      # $HOME last, so its files are listed on their own line
+    files=($dir/.dotfiles/*.sh(N-.D))             # N no-match ok, - follow symlinks, . files only, D include dotted names
+    (( $#files )) || continue
+    names=(${files:t})                            # :t = basename
+    print -r -- "${dim}[${dir/#$home/~}/.dotfiles]${off} ${dim}${(j:, :)names}${off}"
+    for file in $files; do source $file; done
   done
 }

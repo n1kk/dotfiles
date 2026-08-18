@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# ignore-folder — hide specific folders from Spotlight and Time Machine.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+ignore-folder — keep a folder out of Spotlight and Time Machine.
+
+  ignore-folder [-s] [-t] DIR [DIR...]
+
+For each DIR:
+
+  Spotlight     creates an empty .metadata_never_index file inside it, which
+                macOS reads as "never index this subtree".
+
+  Time Machine  runs "tmutil addexclusion", setting the
+                com.apple.metadata:com_apple_backup_excludeItem xattr. These
+                are two unrelated subsystems — the Spotlight marker alone does
+                NOT keep anything out of backups.
+
+Both markers cover everything below DIR, and both live on the directory itself,
+so deleting and recreating it throws them away. Already-marked folders are left
+alone, so re-running is safe.
+
+  -s        Spotlight marker only, leave backups alone
+  -t        Time Machine exclusion only, no Spotlight marker
+  -h        this help
+
+  ignore-folder node_modules
+  ignore-folder ~/Downloads/big-dataset ~/scratch
+  ignore-folder -s target        # Rust build dir, keep it in backups
+
+To sweep a whole tree of node_modules directories, use ignore-all-node-modules.
+EOF
+}
+
+do_spotlight=1
+do_backup=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) do_backup=0; shift ;;
+    -t) do_spotlight=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+[ "$do_backup" -eq 1 ] && need tmutil "macOS only"
+
+status=0
+count=0
+created=0
+existing=0
+added=0
+already=0
+
+for dir in "$@"; do
+  if [ ! -d "$dir" ]; then
+    echo "❌ Not a directory: $dir" >&2
+    status=1
+    continue
+  fi
+  count=$((count + 1))
+
+  if [ "$do_spotlight" -eq 1 ]; then
+    marker="$dir/.metadata_never_index"
+    if [ -f "$marker" ]; then
+      existing=$((existing + 1))
+      [ $# -eq 1 ] && echo "·  Indexing already off: $dir"
+    elif touch "$marker" 2>/dev/null; then
+      echo "✅ Indexing off: $dir"
+      created=$((created + 1))
+    else
+      echo "❌ Failed to write $marker (permission denied?)" >&2
+      status=1
+    fi
+  fi
+
+  if [ "$do_backup" -eq 1 ]; then
+    # isexcluded is also true when a parent path or a system default already
+    # covers it, so this skips redundant xattr writes
+    case "$(tmutil isexcluded "$dir" 2>/dev/null)" in
+      \[Excluded\]*)
+        already=$((already + 1))
+        [ $# -eq 1 ] && echo "·  Backups already off: $dir" ;;
+      *)
+        if tmutil addexclusion "$dir" 2>/dev/null; then
+          echo "🚫 Backups off: $dir"
+          added=$((added + 1))
+        else
+          echo "❌ Failed to exclude from backups: $dir" >&2
+          status=1
+        fi ;;
+    esac
+  fi
+done
+
+# Per-folder "already off" lines are noise across a big sweep, so past one
+# folder they collapse into these counts instead.
+if [ "$count" -gt 1 ]; then
+  echo
+  echo "📊 Summary:"
+  [ "$do_spotlight" -eq 1 ] && \
+    echo "   Spotlight markers: $created created, $existing already there"
+  [ "$do_backup" -eq 1 ] && \
+    echo "   Backup exclusions: $added added, $already already excluded"
+  echo "   Folders processed: $count"
+fi
+
+exit $status

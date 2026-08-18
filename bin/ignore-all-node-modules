@@ -43,13 +43,11 @@ and cheap. Both markers live on the directory itself, so "rm -rf node_modules
 EOF
 }
 
-do_spotlight=1
-do_backup=1
+flags=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -s) do_backup=0; shift ;;
-    -t) do_spotlight=0; shift ;;
+    -s|-t) flags+=("$1"); shift ;;               # passed straight through to ignore-folder
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) usage >&2; die "unknown option: $1" ;;
@@ -58,56 +56,26 @@ while [ $# -gt 0 ]; do
 done
 
 start_dir="${1:-$PWD}"
-metadata_file=".metadata_never_index"
-created_count=0
-existing_count=0
-excluded_count=0
-already_excluded=0
-total=0
-
 [ -d "$start_dir" ] || die "❌ Directory '$start_dir' does not exist"
-[ "$do_backup" -eq 1 ] && need tmutil "macOS only"
 
 echo "🔍 Searching for node_modules directories in: $start_dir"
 
+dirs=()
 while IFS= read -r -d '' node_modules_dir; do
-    total=$((total + 1))
-
-    if [ "$do_spotlight" -eq 1 ]; then
-        metadata_path="$node_modules_dir/$metadata_file"
-        if [ -f "$metadata_path" ]; then
-            existing_count=$((existing_count + 1))
-        elif touch "$metadata_path" 2>/dev/null; then
-            echo "✅ Indexing off: $metadata_path"
-            created_count=$((created_count + 1))
-        else
-            echo "❌ Failed: $metadata_path (permission denied?)"
-        fi
-    fi
-
-    if [ "$do_backup" -eq 1 ]; then
-        # isexcluded also reports true when a parent path or a system default
-        # already covers it, so this skips redundant xattr writes
-        case "$(tmutil isexcluded "$node_modules_dir" 2>/dev/null)" in
-            \[Excluded\]*)
-                already_excluded=$((already_excluded + 1)) ;;
-            *)
-                if tmutil addexclusion "$node_modules_dir" 2>/dev/null; then
-                    echo "🚫 Backups off: $node_modules_dir"
-                    excluded_count=$((excluded_count + 1))
-                else
-                    echo "❌ Failed to exclude from backups: $node_modules_dir"
-                fi ;;
-        esac
-    fi
+    dirs+=("$node_modules_dir")
 done < <(find "$start_dir" -type d -name "node_modules" -prune -print0)   # -prune: the markers cover
                                                                          # the whole subtree, so never
                                                                          # descend into a node_modules
 
-echo
-echo "📊 Summary:"
-[ "$do_spotlight" -eq 1 ] && \
-  echo "   Spotlight markers: $created_count created, $existing_count already there"
-[ "$do_backup" -eq 1 ] && \
-  echo "   Backup exclusions: $excluded_count added, $already_excluded already excluded"
-echo "   Total node_modules found: $total"
+if [ ${#dirs[@]} -eq 0 ]; then
+    echo "No node_modules directories found."
+    exit 0
+fi
+
+# This script only *finds* directories - ignore-folder is the single
+# implementation of what "ignored" means, and takes the whole list at once.
+# Called by path, not via $PATH, so it works no matter how this was invoked.
+# ${arr[@]+"${arr[@]}"} guards against bash 3.2 treating an empty array as
+# unset under `set -u`.
+exec "$(cd -- "$(dirname -- "$0")" && pwd)/ignore-folder" \
+    ${flags[@]+"${flags[@]}"} "${dirs[@]}"

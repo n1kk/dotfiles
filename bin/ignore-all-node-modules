@@ -1,60 +1,113 @@
 #!/usr/bin/env bash
-# ignore-all-node-modules — drop a .metadata_never_index marker into every
-# node_modules directory found under a root, so Spotlight stops indexing them.
+# ignore-all-node-modules — mark every node_modules directory under a root so
+# Spotlight stops indexing it (.metadata_never_index) and Time Machine stops
+# backing it up (com_apple_backup_excludeItem xattr, via tmutil).
 set -u
 
 . "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
 
 usage() {
   cat <<'EOF'
-ignore-all-node-modules — stop Spotlight indexing every node_modules under a directory.
+ignore-all-node-modules — keep every node_modules out of Spotlight and Time Machine.
 
-  ignore-all-node-modules [DIR]
+  ignore-all-node-modules [-s] [-t] [DIR]
 
-Finds every node_modules directory below DIR (default: current directory) and
-creates an empty .metadata_never_index file inside it. macOS treats that as
-"never index this subtree", which keeps mds_stores small and stops node_modules
-hits from swamping Spotlight results.
+Finds every node_modules directory below DIR (default: current directory) and,
+for each one:
+
+  Spotlight     creates an empty .metadata_never_index file inside it. macOS
+                treats that as "never index this subtree", which keeps
+                mds_stores small and stops node_modules hits from swamping
+                search results.
+
+  Time Machine  runs "tmutil addexclusion", which sets the
+                com.apple.metadata:com_apple_backup_excludeItem xattr on the
+                directory. These are two unrelated subsystems — the Spotlight
+                marker alone does NOT keep anything out of backups.
+
+  -s        Spotlight marker only, leave backups alone
+  -t        Time Machine exclusion only, no Spotlight marker
+  -h        this help
+
+The markers apply to everything below them, so the search never descends into a
+node_modules it has found — nested ones are already covered, and skipping them
+is what keeps the scan fast.
 
 Already-marked directories are counted and left alone, so re-running is safe
-and cheap. Marking is per-directory: new node_modules created later need
-another run.
-
-  -h        this help
+and cheap. Both markers live on the directory itself, so "rm -rf node_modules
+&& npm install" throws them away and needs another run.
 
   ignore-all-node-modules              # everything under .
   ignore-all-node-modules ~/dev        # everything under ~/dev
+  ignore-all-node-modules -s ~/dev     # Spotlight only
 EOF
 }
 
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-esac
+do_spotlight=1
+do_backup=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) do_backup=0; shift ;;
+    -t) do_spotlight=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
 
 start_dir="${1:-$PWD}"
 metadata_file=".metadata_never_index"
 created_count=0
 existing_count=0
+excluded_count=0
+already_excluded=0
+total=0
 
 [ -d "$start_dir" ] || die "❌ Directory '$start_dir' does not exist"
+[ "$do_backup" -eq 1 ] && need tmutil "macOS only"
 
 echo "🔍 Searching for node_modules directories in: $start_dir"
 
 while IFS= read -r -d '' node_modules_dir; do
-    metadata_path="$node_modules_dir/$metadata_file"
+    total=$((total + 1))
 
-    if [ -f "$metadata_path" ]; then
-        existing_count=$((existing_count + 1))
-    elif touch "$metadata_path" 2>/dev/null; then
-        echo "✅ Created: $metadata_path"
-        created_count=$((created_count + 1))
-    else
-        echo "❌ Failed: $metadata_path (permission denied?)"
+    if [ "$do_spotlight" -eq 1 ]; then
+        metadata_path="$node_modules_dir/$metadata_file"
+        if [ -f "$metadata_path" ]; then
+            existing_count=$((existing_count + 1))
+        elif touch "$metadata_path" 2>/dev/null; then
+            echo "✅ Indexing off: $metadata_path"
+            created_count=$((created_count + 1))
+        else
+            echo "❌ Failed: $metadata_path (permission denied?)"
+        fi
     fi
-done < <(find "$start_dir" -type d -name "node_modules" -print0)
+
+    if [ "$do_backup" -eq 1 ]; then
+        # isexcluded also reports true when a parent path or a system default
+        # already covers it, so this skips redundant xattr writes
+        case "$(tmutil isexcluded "$node_modules_dir" 2>/dev/null)" in
+            \[Excluded\]*)
+                already_excluded=$((already_excluded + 1)) ;;
+            *)
+                if tmutil addexclusion "$node_modules_dir" 2>/dev/null; then
+                    echo "🚫 Backups off: $node_modules_dir"
+                    excluded_count=$((excluded_count + 1))
+                else
+                    echo "❌ Failed to exclude from backups: $node_modules_dir"
+                fi ;;
+        esac
+    fi
+done < <(find "$start_dir" -type d -name "node_modules" -prune -print0)   # -prune: the markers cover
+                                                                         # the whole subtree, so never
+                                                                         # descend into a node_modules
 
 echo
 echo "📊 Summary:"
-echo "   Created: $created_count files"
-echo "   Already existed: $existing_count files"
-echo "   Total node_modules found: $((created_count + existing_count))"
+[ "$do_spotlight" -eq 1 ] && \
+  echo "   Spotlight markers: $created_count created, $existing_count already there"
+[ "$do_backup" -eq 1 ] && \
+  echo "   Backup exclusions: $excluded_count added, $already_excluded already excluded"
+echo "   Total node_modules found: $total"

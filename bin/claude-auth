@@ -1,21 +1,55 @@
+#!/usr/bin/env zsh
+# claude-auth — save, restore and list Claude Code login profiles, so several
+# accounts can share one machine.
+#
+# A profile captures the three places a login lives:
+#   ~/.claude.json                 the identity keys (oauthAccount, userID)
+#   the "Claude Code-credentials"  keychain entry
+#   ~/.claude/.credentials.json    the on-disk credentials file
+# and stores them under ~/.claude-session-<profile>/.
+
+emulate -L zsh
+
+. "${0:A:h}/../lib.sh"
+
 CLAUDE_IDENTITY_KEYS='["oauthAccount","userID"]'
 CLAUDE_KEYCHAIN_SERVICE="Claude Code-credentials"
 
-_claude_kc_account() {
+usage() {
+  cat <<'EOF'
+claude-auth — save/restore Claude Code logins as named profiles.
+
+  claude-auth save    PROFILE   capture the current login into PROFILE
+  claude-auth restore PROFILE   make PROFILE the active login
+  claude-auth list              show saved profiles and their emails
+  claude-auth -h                this help
+
+Profiles live in ~/.claude-session-<profile> (mode 700). Restoring first
+backs the current login up to ~/.claude-session-autobackup, so a bad switch
+is recoverable.
+
+Requires jq. After a restore, fully quit and reopen VS Code / your terminal —
+Claude Code caches the credentials it started with.
+
+  claude-auth save work
+  claude-auth save personal
+  claude-auth restore work
+EOF
+}
+
+kc_account() {
   security find-generic-password -s "$CLAUDE_KEYCHAIN_SERVICE" 2>/dev/null \
     | awk -F'"' '/"acct"<blob>=/ {print $4; exit}'
 }
 
-claude-auth-save() {
-  emulate -L zsh
-  local profile="$1"
-  [[ -n "$profile" ]] || { echo "Usage: claude-session-save <profile-name>" >&2; return 1 }
-  command -v jq >/dev/null || { echo "Error: jq is required (brew install jq)" >&2; return 1 }
+cmd_save() {
+  local profile="${1:-}"
+  [[ -n "$profile" ]] || die "Usage: claude-auth save <profile-name>"
+  need jq "brew install jq"
 
   local dest="$HOME/.claude-session-$profile" saved=0
   if [[ -e "$dest" ]]; then
-    read -q "REPLY?$dest already exists. Overwrite? [y/N] "; echo
-    [[ "$REPLY" == [yY] ]] || { echo "Aborted."; return 1 }
+    confirm "$dest already exists. Overwrite?" || die "Aborted."
   fi
   mkdir -p "$dest" && chmod 700 "$dest"
 
@@ -30,7 +64,7 @@ claude-auth-save() {
 
   if security find-generic-password -s "$CLAUDE_KEYCHAIN_SERVICE" -w > "$dest/keychain.json" 2>/dev/null; then
     chmod 600 "$dest/keychain.json"
-    _claude_kc_account > "$dest/keychain.acct"
+    kc_account > "$dest/keychain.acct"
     echo "saved keychain token"
     saved=1
   else
@@ -44,18 +78,21 @@ claude-auth-save() {
     saved=1
   fi
 
-  (( saved )) || { echo "Nothing to save - are you logged in?" >&2; return 1 }
+  (( saved )) || die "Nothing to save - are you logged in?"
   echo "-> $dest"
 }
 
-claude-auth-restore() {
-  emulate -L zsh
-  local profile="$1"
-  [[ -n "$profile" ]] || { echo "Usage: claude-session-restore <profile-name>" >&2; claude-session-list; return 1 }
-  command -v jq >/dev/null || { echo "Error: jq is required (brew install jq)" >&2; return 1 }
+cmd_restore() {
+  local profile="${1:-}"
+  if [[ -z "$profile" ]]; then
+    echo "Usage: claude-auth restore <profile-name>" >&2
+    cmd_list
+    return 1
+  fi
+  need jq "brew install jq"
 
   local src="$HOME/.claude-session-$profile"
-  [[ -d "$src" ]] || { echo "Error: profile '$profile' not found at $src" >&2; return 1 }
+  [[ -d "$src" ]] || die "Error: profile '$profile' not found at $src"
 
   local backup="$HOME/.claude-session-autobackup"
   mkdir -p "$backup" && chmod 700 "$backup"
@@ -73,7 +110,7 @@ claude-auth-restore() {
        'reduce $keys[] as $k (.; if ($s[0]|has($k)) then .[$k] = $s[0][$k] else del(.[$k]) end)' \
        "$HOME/.claude.json" > "$HOME/.claude.json.tmp" \
       && mv -- "$HOME/.claude.json.tmp" "$HOME/.claude.json" \
-      || { echo "Error: merge failed, ~/.claude.json untouched" >&2; rm -f "$HOME/.claude.json.tmp"; return 1 }
+      || { rm -f "$HOME/.claude.json.tmp"; die "Error: merge failed, ~/.claude.json untouched" }
     echo "restored identity: $(jq -r '.oauthAccount.emailAddress // "unknown"' "$HOME/.claude.json")"
   fi
 
@@ -83,7 +120,7 @@ claude-auth-restore() {
     security add-generic-password -U -s "$CLAUDE_KEYCHAIN_SERVICE" -a "$acct" \
       -w "$(<"$src/keychain.json")" \
       && echo "restored keychain token" \
-      || { echo "Error: keychain write failed" >&2; return 1 }
+      || die "Error: keychain write failed"
   fi
 
   if [[ -f "$src/credentials.json" ]]; then
@@ -95,8 +132,7 @@ claude-auth-restore() {
   echo "Fully quit and reopen VS Code. Previous state backed up to $backup"
 }
 
-claude-auth-list() {
-  emulate -L zsh
+cmd_list() {
   local -a profiles
   profiles=(${HOME}/.claude-session-*(N/:t))
   profiles=(${profiles:#.claude-session-autobackup})
@@ -108,3 +144,10 @@ claude-auth-list() {
   done
 }
 
+case "${1:-}" in
+  save)              shift; cmd_save "$@" ;;
+  restore)           shift; cmd_restore "$@" ;;
+  list|ls)           shift; cmd_list "$@" ;;
+  -h|--help|help|'') usage ;;
+  *)                 usage >&2; exit 1 ;;
+esac

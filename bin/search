@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# search — find files by name substring, printed as clickable file:// URLs.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+search — find files whose name contains PATTERN, as clickable file:// URLs.
+
+  search PATTERN [DIR]
+
+  PATTERN   matched case-insensitively anywhere in the file name
+  DIR       directory to search (default: current directory)
+  -h        this help
+
+  search config              # every *config* under .
+  search .env ~/code         # every *.env* under ~/code
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  '') usage >&2; exit 1 ;;
+esac
+
+pattern="$1"
+dir="${2:-.}"
+
+[ -d "$dir" ] || die "search: no such directory: $dir"
+abs_dir=$(CDPATH= cd -- "$dir" && pwd) || die "search: cannot enter: $dir"
+
+/usr/bin/find "$abs_dir" -iname "*$pattern*" 2>/dev/null | while IFS= read -r file; do
+  printf 'file://%s\n' "$file"
+done

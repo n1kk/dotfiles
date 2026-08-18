@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-sessions.sh — manage Claude Code sessions that got orphaned by a moved
+# claude-session — manage Claude Code sessions that got orphaned by a moved
 # or renamed project folder.
 #
 # Claude Code binds each session to the directory it was started in and stores
@@ -8,20 +8,36 @@
 # where <encoded-cwd> is the absolute path with every non-alphanumeric character
 # replaced by "-". Move the project and /resume can no longer find it.
 #
-# Install:   source /path/to/claude-sessions.sh     (add to ~/.bashrc or ~/.zshrc)
-# Or run:    ./claude-sessions.sh list|move [args]
-#
-# Provides:  cc-sessions        list sessions and the folder each is bound to
-#            cc-session-move    rebind sessions from an old path to a new one
-#
-# Works in bash 4+ and zsh. No jq or other dependencies.
+# No jq or other dependencies.
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+    cat <<'EOF'
+claude-session — inspect and re-bind Claude Code sessions.
+
+  claude-session list [options]            list sessions and their project folders
+  claude-session move [options] OLD NEW    re-bind sessions to a moved folder
+  claude-session -h                        this help
+
+Claude Code ties every session to the directory it started in, so renaming or
+moving a project hides its history from /resume. "list" shows what is bound
+where (✗ marks a folder that no longer exists), "move" re-binds it.
+
+  claude-session list -b                   what is broken right now
+  claude-session move ~/code/old ~/code/new
+  cd ~/code/new && claude --resume
+
+Run "claude-session list -h" or "claude-session move -h" for per-command options.
+EOF
+}
 
 # ---------------------------------------------------------------------------
 # internal helpers
 # ---------------------------------------------------------------------------
 
 _cc_projects_dir() {
-    printf '%s/projects' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    printf '%s/projects' "$(claude_config_dir)"
 }
 
 # Claude Code's project-directory encoding: non-alphanumerics become "-".
@@ -76,14 +92,14 @@ _cc_warn_len() {
     [ ${#1} -le 200 ] && return 0
     echo "WARNING: encoded name for '$2' is ${#1} chars. Claude Code truncates" >&2
     echo "         names over 200 chars and appends a hash of the full path," >&2
-    echo "         which this function does not reproduce. Verify by hand." >&2
+    echo "         which this script does not reproduce. Verify by hand." >&2
 }
 
 # ---------------------------------------------------------------------------
-# cc-sessions — list sessions and their bound project folders
+# list — sessions and their bound project folders
 # ---------------------------------------------------------------------------
 
-claude-session-list() {
+cmd_list() {
     local projects_dir only_broken=0 preview=0 filter="" limit=0
     local OPTIND=1 OPTARG opt
     local rows mtime file sid cwd state mark when size count=0
@@ -96,13 +112,13 @@ claude-session-list() {
             l) limit="$OPTARG" ;;
             h|*)
                 cat <<'EOF'
-claude-session-list — list Claude Code sessions and the project folder each is bound to.
+claude-session list — list Claude Code sessions and the project folder each is bound to.
 
-  claude-session-list              list everything, newest first
-  claude-session-list -b           only sessions whose project folder is gone
-  claude-session-list -p           include a short preview of the conversation
-  claude-session-list -d PATH      only sessions bound under PATH (prefix match)
-  claude-session-list -l N         limit to N results
+  claude-session list              list everything, newest first
+  claude-session list -b           only sessions whose project folder is gone
+  claude-session list -p           include a short preview of the conversation
+  claude-session list -d PATH      only sessions bound under PATH (prefix match)
+  claude-session list -l N         limit to N results
 EOF
                 [ "$opt" = h ] && return 0 || return 1
                 ;;
@@ -149,15 +165,15 @@ EOF
 
     echo
     echo "✗ = project folder is missing (moved/renamed) — session cannot be resumed."
-    echo "  Fix with:    cc-session-move <old-path> <new-path>"
+    echo "  Fix with:    claude-session move <old-path> <new-path>"
     echo "  Resume with: cd <project> && claude --resume <session-id>"
 }
 
 # ---------------------------------------------------------------------------
-# cc-session-move — rebind sessions from an old project path to a new one
+# move — rebind sessions from an old project path to a new one
 # ---------------------------------------------------------------------------
 
-claude-session-move() {
+cmd_move() {
     local session="" copy=0 deep=0 dry=0 force=0
     local OPTIND=1 OPTARG opt
     local claude_dir projects_dir old new src_dir dst_dir old_p new_r
@@ -174,9 +190,9 @@ claude-session-move() {
             f) force=1 ;;
             h|*)
                 cat <<'EOF'
-claude-session-move — rebind Claude Code sessions to a moved/renamed project folder.
+claude-session move — rebind Claude Code sessions to a moved/renamed project folder.
 
-  claude-session-move [options] OLD_PATH NEW_PATH
+  claude-session move [options] OLD_PATH NEW_PATH
 
 It moves the transcripts into the project directory encoded from NEW_PATH and
 rewrites the "cwd" field inside each one so Claude Code agrees.
@@ -189,7 +205,7 @@ rewrites the "cwd" field inside each one so Claude Code agrees.
   -f       skip the confirmation prompt
   -h       this help
 
-  claude-session-move ~/code/old-name ~/code/new-name
+  claude-session move ~/code/old-name ~/code/new-name
   cd ~/code/new-name && claude --resume
 EOF
                 [ "$opt" = h ] && return 0 || return 1
@@ -199,11 +215,11 @@ EOF
     shift $((OPTIND - 1))
 
     if [ $# -ne 2 ]; then
-        echo "Usage: claude-session-move [options] OLD_PATH NEW_PATH   (-h for help)" >&2
+        echo "Usage: claude-session move [options] OLD_PATH NEW_PATH   (-h for help)" >&2
         return 1
     fi
 
-    claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    claude_dir=$(claude_config_dir)
     projects_dir=$(_cc_projects_dir)
     old=$(_cc_abspath "$1")
     new=$(_cc_abspath "$2")
@@ -255,12 +271,7 @@ EOF
     fi
 
     if [ $force -eq 0 ]; then
-        printf 'Proceed? [y/N] '
-        read -r ans
-        case "$ans" in
-            y|Y|yes|YES) ;;
-            *) echo "Aborted."; return 1 ;;
-        esac
+        confirm "Proceed?" || { echo "Aborted."; return 1; }
     fi
 
     old_p=$(_cc_esc_pat "$old")
@@ -313,29 +324,14 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# CLI dispatch when executed rather than sourced
+# dispatch
 # ---------------------------------------------------------------------------
 
-# Detect "sourced" portably: zsh has no BASH_SOURCE, and $0 == $0 would
-# otherwise make sourcing this file run the CLI.
-_cc_sourced=0
-if [ -n "${ZSH_VERSION:-}" ]; then
-    case ":${ZSH_EVAL_CONTEXT:-}:" in *:file:*) _cc_sourced=1 ;; esac
-elif [ -n "${BASH_VERSION:-}" ]; then
-    [ "${BASH_SOURCE[0]}" != "$0" ] && _cc_sourced=1
-fi
-
-if [ "$_cc_sourced" -eq 0 ]; then
-    _cc_cmd="${1:-list}"
-    [ $# -gt 0 ] && shift
-    case "$_cc_cmd" in
-        list|ls|sessions) cc-sessions "$@" ;;
-        move|mv|rebind)   cc-session-move "$@" ;;
-        -h|--help|help)
-            echo "Usage: $0 list [opts]        # see cc-sessions -h"
-            echo "       $0 move [opts] OLD NEW # see cc-session-move -h"
-            ;;
-        *) cc-sessions "$_cc_cmd" "$@" ;;
-    esac
-fi
-unset _cc_sourced
+cmd="${1:-list}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    list|ls|sessions) cmd_list "$@" ;;
+    move|mv|rebind)   cmd_move "$@" ;;
+    -h|--help|help)   usage ;;
+    *)                usage >&2; exit 1 ;;
+esac

@@ -103,10 +103,18 @@ precmd() {
   P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}%~%f"
   P_GIT="${vcs_info_msg_0_}"
 
+  # Only a JS project cares about these, and skipping them elsewhere also skips
+  # the node/npm calls behind them. P_JS carries its own leading space so the
+  # prompt does not keep a gap where it used to be.
   # These set P_NODE_V / P_NPM_V directly rather than echoing: "$(...)" is a
   # subshell, so the version cache they keep would be thrown away.
-  p_node_v
-  p_npm_v
+  if [[ -f package.json ]]; then
+    p_node_v
+    p_npm_v
+    P_JS=" ${P_NODE_V} ${P_NPM_V}"
+  else
+    P_JS=""
+  fi
 
   # status line above the prompt: [ <exit> <elapsed> ]
   P_PRE_PROMPT="[ ${P_EXITCODE} %F{${P_TIME_TOOK_COLOR}}${P_TIME_TOOK}%f ]${SEP}"
@@ -117,7 +125,7 @@ precmd() {
   fi
 
   setopt PROMPT_SUBST
-  PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${vcs_info_msg_0_} ${P_NODE_V} ${P_NPM_V}${P_POST_PROMPT} ${P_INPUT_CHAR}'
+  PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${vcs_info_msg_0_}${P_JS}${P_POST_PROMPT} ${P_INPUT_CHAR}'
 }
 
 # Asking node/npm for their version means starting node - npm -v alone is a
@@ -139,7 +147,7 @@ p_node_v() {
 }
 
 p_npm_v() {
-  local tool color symbol
+  local tool color symbol v
   if [ -f ./pnpm-lock.yaml ]; then
     tool=pnpm color=yellow symbol=$P_PNPM_SYMBOL
   elif [ -f ./yarn.lock ]; then
@@ -152,7 +160,10 @@ p_npm_v() {
   if [[ "$tool:$PATH" != $p_pkg_v_key ]]; then
     p_pkg_v_key="$tool:$PATH"
     if (( $+commands[$tool] )); then
-      p_pkg_v_cache=${$(command $tool -v)%%.*}     # 11.2.0 -> 11
+      v=${$(command $tool -v)#v}
+      # split on "." and keep the first two, rather than trimming the last
+      # component - that would turn 9.0.0-alpha.1 into 9.0.0-alpha
+      p_pkg_v_cache=${(j:.:)${(s:.:)v}[1,2]}       # 11.7.0 -> 11.7
     else
       p_pkg_v_cache="-"
     fi

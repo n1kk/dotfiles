@@ -1,4 +1,12 @@
-p_time_took_timer=$(date +%s.%N)
+zmodload zsh/datetime     # $EPOCHREALTIME: float seconds, and no fork per prompt
+typeset -F SECONDS        # sub-second $SECONDS. Counts from shell start no matter
+                          # where this runs, so the first prompt can report real
+                          # startup - including .zshenv and everything in .zshrc
+                          # sourced before this file. Set p_time_took_timer
+                          # yourself if you want to time from some other point.
+typeset -g p_startup_reported=0
+typeset -g p_node_v_key="" p_node_v_cache=""
+typeset -g p_pkg_v_key=""  p_pkg_v_cache=""
 
 $var() { echo "${!1}"; }
 $truthy() { [[ "${!1,,}" =~ ^(1|true)$ ]]; }
@@ -84,9 +92,13 @@ precmd() {
   P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}%~%f"
   P_GIT="${vcs_info_msg_0_}"
 
-  P_NODE_V="$(p_node_v)"
-  P_NPM_V="$(p_npm_v)"
-  P_TIME_TOOK="$(p_time_took_end)"
+  # Stop the clock first: p_node_v/p_npm_v shell out, and timing them as part
+  # of the command you just ran added their cost to every reported time.
+  # These set P_TIME_TOOK / P_NODE_V / P_NPM_V directly rather than echoing:
+  # "$(...)" is a subshell, so anything they remember would be thrown away.
+  p_time_took_end
+  p_node_v
+  p_npm_v
 
   P_PRE_PROMPT="${P_EXITCODE}"
   if [[ -n "$P_PRE_PROMPT" ]]; then
@@ -102,52 +114,64 @@ precmd() {
   PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${P_TIME_TOOK}${vcs_info_msg_0_} ${P_NODE_V} ${P_NPM_V}${P_POST_PROMPT} ${P_INPUT_CHAR}'
 }
 
+# Asking node/npm for their version means starting node - npm -v alone is a
+# quarter of a second, and it ran before every prompt. Every version manager
+# (nvm, fnm, volta, asdf) switches versions by rewriting $PATH, so an unchanged
+# $PATH means an unchanged binary and the answer can be reused. `command` skips
+# the npm/pnpm/yarn wrapper functions from .node_modules_ignore.sh.
+
 p_node_v() {
-  if which node > /dev/null; then
-    local NODE_V_MAJOR=$(node -v | cut -d "." -f 1)
-    echo "%F{green}${P_NODE_SYMBOL}%f ${NODE_V_MAJOR}"
-  else
-    echo "%F{green}${P_NODE_SYMBOL}%f -"
+  if [[ $PATH != $p_node_v_key ]]; then
+    p_node_v_key=$PATH
+    if (( $+commands[node] )); then
+      p_node_v_cache=${$(command node -v)%%.*}     # v24.1.0 -> v24
+    else
+      p_node_v_cache="-"
+    fi
   fi
+  P_NODE_V="%F{green}${P_NODE_SYMBOL}%f ${p_node_v_cache}"
 }
 
 p_npm_v() {
+  local tool color symbol
   if [ -f ./pnpm-lock.yaml ]; then
-    if which pnpm > /dev/null; then
-      local PNPM_V_MAJOR=$(pnpm -v | cut -d "." -f 1)
-      echo "%F{yellow}${P_PNPM_SYMBOL}%f ${PNPM_V_MAJOR}"
-    else
-      echo "%F{yellow}${P_PNPM_SYMBOL}%f -"
-    fi
+    tool=pnpm color=yellow symbol=$P_PNPM_SYMBOL
   elif [ -f ./yarn.lock ]; then
-    if which yarn > /dev/null; then
-      local YARN_V_MAJOR=$(yarn -v | cut -d "." -f 1)
-      echo "%F{blue}${P_YARN_SYMBOL}%f ${YARN_V_MAJOR}"
+    tool=yarn color=blue   symbol=$P_YARN_SYMBOL
+  else
+    tool=npm  color=red    symbol=$P_NPM_SYMBOL
+  fi
+
+  # keyed on the tool too, since that is chosen per directory by lockfile
+  if [[ "$tool:$PATH" != $p_pkg_v_key ]]; then
+    p_pkg_v_key="$tool:$PATH"
+    if (( $+commands[$tool] )); then
+      p_pkg_v_cache=${$(command $tool -v)%%.*}     # 11.2.0 -> 11
     else
-      echo "%F{blue}${P_YARN_SYMBOL}%f -"
-    fi
-  else 
-    if which npm > /dev/null; then
-      local NPM_V_MAJOR=$(npm -v | cut -d "." -f 1)
-      echo "%F{red}${P_NPM_SYMBOL}%f ${NPM_V_MAJOR}"
-    else
-      echo "%F{red}${P_NPM_SYMBOL}%f -"
+      p_pkg_v_cache="-"
     fi
   fi
+  P_NPM_V="%F{$color}${symbol}%f ${p_pkg_v_cache}"
 }
 
 p_time_took_start() {
-  p_time_took_timer=$(date +%s.%N)
+  p_time_took_timer=$EPOCHREALTIME
 }
 
 p_time_took_end() {
-  local elapsed_formatted=""
-  
+  local elapsed elapsed_formatted=""
+
   if [ $p_time_took_timer ]; then
-    local now=$(date +%s.%N)
-    local elapsed=$((now - p_time_took_timer))
-    # local elapsed="62.123"
-    
+    elapsed=$((EPOCHREALTIME - p_time_took_timer))
+    unset p_time_took_timer
+  elif (( ! p_startup_reported )); then
+    # No timer means no command ran, so this is the first prompt: report how
+    # long the shell took to start, straight from $SECONDS.
+    elapsed=$SECONDS
+    p_startup_reported=1
+  fi
+
+  if [ -n "$elapsed" ]; then
     # Format the time nicely
     if (( elapsed >= 60 )); then
       local minutes=$((elapsed / 60))
@@ -156,11 +180,11 @@ p_time_took_end() {
     else
       elapsed_formatted="$(printf "%.3f" $elapsed)"
     fi
-    
-    unset p_time_took_timer
   fi
 
   if [ -n "$elapsed_formatted" ]; then
-    echo "${P_TIME_TOOK_SYMBOL}${elapsed_formatted} "    
+    P_TIME_TOOK="${P_TIME_TOOK_SYMBOL}${elapsed_formatted} "
+  else
+    P_TIME_TOOK=""
   fi
 }

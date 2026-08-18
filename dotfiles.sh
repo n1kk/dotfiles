@@ -1,5 +1,8 @@
 typeset -gaU _dotfiles_sourced                    # dirs already sourced this session, so cd can't re-source them
 
+zmodload zsh/datetime                             # $EPOCHREALTIME: float seconds, no fork per file
+: ${DOTFILES_TIME_FMT:=%.2f}                      # how each file's source time is printed, in seconds
+
 # Fills $dim / $off in the *caller's* scope - both callers declare them local,
 # so nothing leaks. Empty unless stdout is a real terminal.
 _dotfiles_colors() {
@@ -16,7 +19,7 @@ dotfiles-load() {
   local start=${${1:-$PWD}:A} home=${HOME:A} dir file   # :A = absolute path, symlinks resolved
   local -aU dirs                                  # -U dedupes, so a dir can't be sourced twice
   local -a files names bins
-  local bin
+  local bin t0 dt
   local dim off
   _dotfiles_colors
 
@@ -36,10 +39,15 @@ dotfiles-load() {
     (( $#files )) || [[ -n $bin ]] || continue
     if (( ! force )) && (( $_dotfiles_sourced[(Ie)$dir] )); then continue; fi   # (Ie) = index of exact match, 0 if absent
     _dotfiles_sourced+=($dir)
-    names=(${files:t})                            # :t = basename
+    names=()
+    for file in $files; do                        # source first, so each entry can carry its own timing
+      t0=$EPOCHREALTIME
+      source $file
+      printf -v dt $DOTFILES_TIME_FMT $(( EPOCHREALTIME - t0 ))   # -v: assign, no subshell
+      names+=("${file:t} ($dt)")
+    done
     [[ -n $bin ]] && { names+=(bin/); (( $path[(Ie)$bin] )) || bins+=($bin) }   # skip if already on $PATH
     print -r -- "${dim}<${dir/#$home/~}/.dotfiles>${off} ${dim}${(j:, :)names}${off}"
-    for file in $files; do source $file; done
   done
   (( $#bins )) && path=($bins $path)              # after the loop, so the nearest .dotfiles/bin wins
 }

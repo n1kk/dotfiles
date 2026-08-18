@@ -4,7 +4,6 @@ typeset -F SECONDS        # sub-second $SECONDS. Counts from shell start no matt
                           # startup - including .zshenv and everything in .zshrc
                           # sourced before this file. Set p_time_took_timer
                           # yourself if you want to time from some other point.
-typeset -g p_startup_reported=0
 typeset -g p_node_v_key="" p_node_v_cache=""
 typeset -g p_pkg_v_key=""  p_pkg_v_cache=""
 
@@ -34,6 +33,12 @@ P_PNPM_SYMBOL=" "
 P_YARN_SYMBOL=" "
 P_SSH_AGENT_SYMBOL=" "
 P_TIME_TOOK_SYMBOL="󱦟 " # 󱦠 󰔛 󱦟
+# P_TIME_TOOK_SYMBOL="" # 󱦠 󰔛 󱦟
+P_TIME_TOOK_COLOR="242"    # grey; 8 or 240-245 depending on how dim you want it
+P_EXIT_OK_SYMBOL="✓ "      # swap for a nerd glyph if you prefer:
+P_EXIT_OK_COLOR="green"
+P_EXIT_ERR_SYMBOL="✗ "     #
+P_EXIT_ERR_COLOR="red"
 P_NEW_LINE_CHAR=$'\n'
 
 autoload -Uz vcs_info
@@ -72,12 +77,18 @@ preexec() {
 }
 
 precmd() {
+  # Stop the clock before anything else in here runs: vcs_info shells out to
+  # git, and whatever precmd spends is not part of the command you just ran.
+  p_time_took_end
+
   vcs_info
 
   SEP="$P_NEW_LINE_CHAR"
   if [[ $P_SINGLELINE -ne 0 ]]; then SEP=""; fi
-  # print last commands exit code if it was non zero
-  P_EXITCODE="%(?..%F{red}[%?]%f) "
+  # Always show the exit code: green check + 0 on success, red cross + the code
+  # otherwise. %(?...) is resolved at render time, so it still sees the real
+  # exit status even though vcs_info has run since.
+  P_EXITCODE="%(?.%F{${P_EXIT_OK_COLOR}}${P_EXIT_OK_SYMBOL}0%f.%F{${P_EXIT_ERR_COLOR}}${P_EXIT_ERR_SYMBOL}%?%f)"
   # red input char and username for priviledged mode as a warning
   P_INPUT_CHAR="${SEP}%(!.%F{red}#%f.${P_CARET_SYMBOL} )"
   
@@ -92,18 +103,13 @@ precmd() {
   P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}%~%f"
   P_GIT="${vcs_info_msg_0_}"
 
-  # Stop the clock first: p_node_v/p_npm_v shell out, and timing them as part
-  # of the command you just ran added their cost to every reported time.
-  # These set P_TIME_TOOK / P_NODE_V / P_NPM_V directly rather than echoing:
-  # "$(...)" is a subshell, so anything they remember would be thrown away.
-  p_time_took_end
+  # These set P_NODE_V / P_NPM_V directly rather than echoing: "$(...)" is a
+  # subshell, so the version cache they keep would be thrown away.
   p_node_v
   p_npm_v
 
-  P_PRE_PROMPT="${P_EXITCODE}"
-  if [[ -n "$P_PRE_PROMPT" ]]; then
-    P_PRE_PROMPT="${P_PRE_PROMPT}${SEP}"
-  fi
+  # status line above the prompt: [ <exit> <elapsed> ]
+  P_PRE_PROMPT="[ ${P_EXITCODE} %F{${P_TIME_TOOK_COLOR}}${P_TIME_TOOK}%f ]${SEP}"
 
   P_POST_PROMPT="${vcs_info_msg_1_}"
   if [[ -n "$P_POST_PROMPT" ]]; then
@@ -111,7 +117,7 @@ precmd() {
   fi
 
   setopt PROMPT_SUBST
-  PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${P_TIME_TOOK}${vcs_info_msg_0_} ${P_NODE_V} ${P_NPM_V}${P_POST_PROMPT} ${P_INPUT_CHAR}'
+  PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${vcs_info_msg_0_} ${P_NODE_V} ${P_NPM_V}${P_POST_PROMPT} ${P_INPUT_CHAR}'
 }
 
 # Asking node/npm for their version means starting node - npm -v alone is a
@@ -159,32 +165,29 @@ p_time_took_start() {
 }
 
 p_time_took_end() {
-  local elapsed elapsed_formatted=""
+  local elapsed elapsed_formatted
 
   if [ $p_time_took_timer ]; then
     elapsed=$((EPOCHREALTIME - p_time_took_timer))
     unset p_time_took_timer
-  elif (( ! p_startup_reported )); then
-    # No timer means no command ran, so this is the first prompt: report how
-    # long the shell took to start, straight from $SECONDS.
-    elapsed=$SECONDS
-    p_startup_reported=1
-  fi
-
-  if [ -n "$elapsed" ]; then
-    # Format the time nicely
-    if (( elapsed >= 60 )); then
-      local minutes=$((elapsed / 60))
-      local seconds=$((elapsed % 60))
-      elapsed_formatted="$(printf "%d:%.3f" $minutes $seconds)"
-    else
-      elapsed_formatted="$(printf "%.3f" $elapsed)"
-    fi
-  fi
-
-  if [ -n "$elapsed_formatted" ]; then
-    P_TIME_TOOK="${P_TIME_TOOK_SYMBOL}${elapsed_formatted} "
   else
-    P_TIME_TOOK=""
+    # No timer means no command ran - the first prompt, or an empty line. Show
+    # the shell's own age instead, so the field is never blank.
+    elapsed=$SECONDS
   fi
+
+  # Format the time nicely. printf -v assigns in place; "$(printf ...)" would
+  # be a subshell for something this hot.
+  local -i ms mins
+  if (( elapsed < 59.9995 )); then
+    printf -v elapsed_formatted "%.3f" $elapsed
+  else
+    # Round to milliseconds *before* splitting, or 59.9996s would truncate to
+    # 0 minutes and then round up to "0:60.000".
+    ms=$(( elapsed * 1000 + 0.5 ))                  # -i truncates, so this rounds
+    mins=$(( ms / 60000 ))
+    printf -v elapsed_formatted "%d:%.3f" $mins $(( (ms - mins * 60000) / 1000.0 ))
+  fi
+
+  P_TIME_TOOK="${P_TIME_TOOK_SYMBOL}${elapsed_formatted}"
 }

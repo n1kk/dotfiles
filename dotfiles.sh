@@ -1,6 +1,15 @@
 typeset -gaU _dotfiles_sourced                    # dirs already sourced this session, so cd can't re-source them
 
-load-dotfiles() {
+# Fills $dim / $off in the *caller's* scope - both callers declare them local,
+# so nothing leaks. Empty unless stdout is a real terminal.
+_dotfiles_colors() {
+  dim='' off=''
+  if [[ -t 1 && -n $TERM && $TERM != dumb ]]; then
+    dim=$'\e[2;90m' off=$'\e[0m'                  # 90 = bright black, i.e. grey
+  fi
+}
+
+dotfiles-load() {
   emulate -L zsh                                  # keep working if a sourced file changes options
   local force=0
   [[ $1 == (-f|--force) ]] && { force=1; shift }  # -f: source again even if already seen
@@ -8,10 +17,8 @@ load-dotfiles() {
   local -aU dirs                                  # -U dedupes, so a dir can't be sourced twice
   local -a files names bins
   local bin
-  local dim='' off=''
-  if [[ -t 1 && -n $TERM && $TERM != dumb ]]; then   # colorize only when stdout is a real terminal
-    dim=$'\e[2;90m' off=$'\e[0m'    # 90 = bright black, i.e. grey
-  fi
+  local dim off
+  _dotfiles_colors
 
   dir=$start
   while true; do
@@ -37,6 +44,32 @@ load-dotfiles() {
   (( $#bins )) && path=($bins $path)              # after the loop, so the nearest .dotfiles/bin wins
 }
 
+# List every executable currently reachable through a .dotfiles/bin on $PATH,
+# grouped by folder, nearest first. A name also provided by an earlier folder
+# (or by anything else on $PATH) is flagged, since only one of them can win.
+dotfiles-list-bins() {
+  emulate -L zsh
+  local bin name
+  local -a bins names
+  rehash                                          # so $commands matches the current $PATH
+
+  bins=(${(M)path:#*/.dotfiles/bin})              # (M) keeps only the matching entries, in $PATH order
+  (( $#bins )) || { echo "No .dotfiles/bin folders on \$PATH."; return 0 }
+
+  for bin in $bins; do
+    names=($bin/*(N-*:t))                         # N no-match ok, - follow symlinks, * executable, :t basename
+    (( $#names )) || continue
+    print -r -- "${bin/#${HOME:A}/~}"
+    for name in $names; do
+      if [[ $commands[$name] == $bin/$name ]]; then
+        print -r -- "  $name"
+      else
+        print -r -- "  $name (shadowed)"
+      fi
+    done
+  done
+}
+
 # use this to run in on path change
 # autoload -Uz add-zsh-hook
-# add-zsh-hook chpwd load-dotfiles   # also load on cd/pushd/popd/autocd/z
+# add-zsh-hook chpwd dotfiles-load   # also load on cd/pushd/popd/autocd/z

@@ -45,28 +45,39 @@ dotfiles-load() {
 }
 
 # List every executable currently reachable through a .dotfiles/bin on $PATH,
-# grouped by folder, nearest first. A name also provided by an earlier folder
-# (or by anything else on $PATH) is flagged, since only one of them can win.
+# grouped by folder, nearest first. Two things get flagged: a name also
+# provided by an earlier folder (or anything else on $PATH), since only one of
+# them can win, and a script that is missing its +x bit, since $PATH skips it.
 dotfiles-list-bins() {
   emulate -L zsh
-  local bin name
-  local -a bins names
+  local bin file name first
+  local -a bins files out
   rehash                                          # so $commands matches the current $PATH
 
   bins=(${(M)path:#*/.dotfiles/bin})              # (M) keeps only the matching entries, in $PATH order
   (( $#bins )) || { echo "No .dotfiles/bin folders on \$PATH."; return 0 }
 
   for bin in $bins; do
-    names=($bin/*(N-*:t))                         # N no-match ok, - follow symlinks, * executable, :t basename
-    (( $#names )) || continue
-    print -r -- "${bin/#${HOME:A}/~}"
-    for name in $names; do
-      if [[ $commands[$name] == $bin/$name ]]; then
-        print -r -- "  $name"
+    files=($bin/*(N-.))                           # N no-match ok, - follow symlinks, . regular files only
+    out=()
+    for file in $files; do
+      name=${file:t}
+      if [[ ! -x $file ]]; then
+        # Only complain about things clearly meant to be run - a README or a
+        # sourced helper sitting in bin/ is not a broken script. `read < file`
+        # is a builtin redirect, so this costs no fork.
+        first=''
+        read -r first < $file 2>/dev/null
+        [[ $first == '#!'* ]] && out+=("  $name (not executable)")
+      elif [[ $commands[$name] == $file ]]; then
+        out+=("  $name")
       else
-        print -r -- "  $name (shadowed)"
+        out+=("  $name (shadowed)")
       fi
     done
+    (( $#out )) || continue                       # skip a folder with nothing worth listing
+    print -r -- "${bin/#${HOME:A}/~}"
+    print -rl -- $out
   done
 }
 

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# to-gif — convert a video to a web-friendly animated GIF, via a two-pass
+# per-clip palette (palettegen/paletteuse) rather than the default 216-color
+# web palette, which is what makes ffmpeg GIFs look banded and bloated.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+to-gif — convert a video to an animated GIF optimized for web.
+
+  to-gif [options] FILE
+
+Builds a color palette from the clip itself instead of using ffmpeg's default
+216-color web palette, which bands badly. On UI recordings — flat colors,
+static background — that is typically both cleaner and about half the size.
+Defaults suit a README or a chat: 640px wide, 12fps, looping.
+
+  -w WIDTH   output width in px, height follows the aspect ratio
+             (default 640; use 0 to keep the original size)
+  -f FPS     frames per second (default 12) — the biggest lever on file size
+  -s TIME    start at TIME (e.g. 5, 0:03, 00:00:03.5)
+  -t SECS    encode only SECS seconds
+  -o FILE    output path (default: input with a .gif extension)
+  -q         higher-quality dithering: smoother gradients, bigger file
+  -h         this help
+
+  to-gif screencast.mov                  # 640px, 12fps
+  to-gif -w 480 -f 10 demo.mp4           # smaller and lighter
+  to-gif -s 0:05 -t 3 -q clip.mov        # 3s from 0:05, best quality
+EOF
+}
+
+width=640
+fps=12
+start=""
+duration=""
+out=""
+# Bayer is ordered dithering: a faint crosshatch, but it compresses far better
+# than error-diffusion because neighbouring frames stay similar. -q swaps in
+# Sierra-Lite, which looks better on gradients and costs 2-3x the bytes.
+dither="bayer:bayer_scale=5"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w) width="${2:-}";    shift 2 ;;
+    -f) fps="${2:-}";      shift 2 ;;
+    -s) start="${2:-}";    shift 2 ;;
+    -t) duration="${2:-}"; shift 2 ;;
+    -o) out="${2:-}";      shift 2 ;;
+    -q) dither="sierra2_4a"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+
+need ffmpeg  "brew install ffmpeg"
+need ffprobe "brew install ffmpeg"
+
+in="$1"
+[ -f "$in" ] || die "no such file: $in"
+[ -n "$out" ] || out="${in%.*}.gif"
+[ "$in" = "$out" ] && die "input and output are the same file: $in"
+
+case "$width" in ''|*[!0-9]*) die "-w wants a whole number of pixels, got: $width" ;; esac
+case "$fps"   in ''|*[!0-9]*) die "-f wants a whole number of frames, got: $fps" ;; esac
+[ "$fps" -gt 0 ] || die "-f must be greater than 0"
+
+# Trim flags go before -i so ffmpeg seeks by keyframe instead of decoding and
+# throwing frames away. Both passes must see the exact same window.
+trim=""
+[ -n "$start" ]    && trim="-ss $start"
+[ -n "$duration" ] && trim="$trim -t $duration"
+
+filters="fps=$fps"
+[ "$width" -gt 0 ] && filters="$filters,scale=$width:-1:flags=lanczos"
+
+palette="$(mktemp -t to-gif)" || die "could not create a temp file"
+mv -- "$palette" "$palette.png" 2>/dev/null || true
+palette="$palette.png"
+trap 'rm -f -- "$palette"' EXIT INT TERM
+
+echo "🎞  $in → $out  (${width}px, ${fps}fps${start:+, from $start}${duration:+, ${duration}s})"
+
+# stats_mode=diff weights the palette toward what actually moves, so a static
+# background does not spend colors that the animation needs.
+echo "   pass 1/2: building palette"
+# shellcheck disable=SC2086
+ffmpeg -v error -y $trim -i "$in" \
+  -vf "$filters,palettegen=stats_mode=diff" \
+  "$palette" || die "❌ palette pass failed"
+
+# diff_mode=rectangle re-encodes only the changed region of each frame.
+echo "   pass 2/2: encoding"
+# shellcheck disable=SC2086
+ffmpeg -v error -y $trim -i "$in" -i "$palette" \
+  -lavfi "$filters,paletteuse=dither=$dither:diff_mode=rectangle" \
+  -loop 0 "$out" || die "❌ encode failed"
+
+in_size=$(du -h "$in"  | cut -f1 | tr -d ' ')
+out_size=$(du -h "$out" | cut -f1 | tr -d ' ')
+echo "✅ $out  ($in_size → $out_size)"

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# to-webm — re-encode a video to WebM, biased hard toward small files.
+# VP9 two-pass by default (the pass-1 stats let the encoder spend bits where
+# they matter), or AV1 with -a for roughly 20-30% smaller again.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+to-webm — convert a video to WebM, optimized for the smallest usable file.
+
+  to-webm [options] FILE
+
+Encodes VP9 in constant-quality mode over two passes, with Opus audio. Give
+one dimension and the other follows the source aspect ratio, rounded to an
+even number of pixels as the codecs require.
+
+  -w WIDTH    scale to WIDTH px, height follows the aspect ratio
+  -H HEIGHT   scale to HEIGHT px, width follows the aspect ratio
+              (pass both to force an exact size, ignoring aspect ratio)
+  -q CRF      quality: lower is better and bigger, higher is smaller.
+              0-63, default 34 for VP9 and 38 for AV1. ±6 is roughly a
+              halving or doubling of size
+  -f FPS      cap the frame rate
+  -b RATE     audio bitrate (default 64k) — try 32k for speech
+  -n          drop the audio track entirely
+  -a          encode AV1 (libsvtav1) instead of VP9: smaller, but decoding
+              needs a 2020-or-newer browser
+  -F          fast mode — encodes several times quicker, files ~10% bigger
+  -o FILE     output path (default: input with a .webm extension)
+  -h          this help
+
+  to-webm screencast.mov              # same size, much smaller file
+  to-webm -w 1280 talk.mp4            # 1280 wide, aspect ratio kept
+  to-webm -H 720 -q 40 -n big.mkv     # 720 tall, tiny, silent
+  to-webm -a -w 960 demo.mp4          # AV1, smallest of all
+EOF
+}
+
+width=""
+height=""
+crf=""
+fps=""
+abitrate="64k"
+audio=1
+av1=0
+fast=0
+out=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w|--width)  width="${2:-}";    shift 2 ;;
+    -H|--height) height="${2:-}";   shift 2 ;;
+    -q)          crf="${2:-}";      shift 2 ;;
+    -f)          fps="${2:-}";      shift 2 ;;
+    -b)          abitrate="${2:-}"; shift 2 ;;
+    -o)          out="${2:-}";      shift 2 ;;
+    -n)          audio=0; shift ;;
+    -a)          av1=1;   shift ;;
+    -F)          fast=1;  shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; break ;;
+    -*)          usage >&2; die "unknown option: $1" ;;
+    *)           break ;;
+  esac
+done
+
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+
+need ffmpeg "brew install ffmpeg"
+
+in="$1"
+[ -f "$in" ] || die "no such file: $in"
+[ -n "$out" ] || out="${in%.*}.webm"
+[ "$in" = "$out" ] && die "input and output are the same file: $in"
+
+for n in "w:$width" "H:$height" "q:$crf" "f:$fps"; do
+  v="${n#*:}"
+  [ -z "$v" ] && continue
+  case "$v" in *[!0-9]*) die "-${n%%:*} wants a whole number, got: $v" ;; esac
+done
+
+# -2 means "work it out from the other side, rounded to an even number" -
+# VP9 and AV1 both need even dimensions.
+scale=""
+if [ -n "$width" ] && [ -n "$height" ]; then
+  scale="scale=$width:$height"
+elif [ -n "$width" ]; then
+  scale="scale=$width:-2"
+elif [ -n "$height" ]; then
+  scale="scale=-2:$height"
+fi
+
+filters=""
+[ -n "$fps" ] && filters="fps=$fps"
+if [ -n "$scale" ]; then
+  [ -n "$filters" ] && filters="$filters,$scale" || filters="$scale"
+fi
+
+vf=()
+[ -n "$filters" ] && vf=(-vf "$filters")
+
+aopts=(-c:a libopus -b:a "$abitrate")
+[ "$audio" -eq 0 ] && aopts=(-an)
+
+size_of() { du -h "$1" | cut -f1 | tr -d ' '; }
+
+echo "🎬 $in → $out"
+
+if [ "$av1" -eq 1 ]; then
+  # SVT-AV1 is already rate-distortion optimised in one pass; a second pass
+  # buys almost nothing, unlike VP9.
+  [ -n "$crf" ] || crf=38
+  preset=4; [ "$fast" -eq 1 ] && preset=8
+  echo "   av1 crf $crf, preset $preset${filters:+, $filters}"
+  ffmpeg -v error -stats -y -i "$in" \
+    "${vf[@]+"${vf[@]}"}" \
+    -c:v libsvtav1 -crf "$crf" -preset "$preset" -pix_fmt yuv420p \
+    "${aopts[@]}" "$out" || die "❌ encode failed"
+else
+  [ -n "$crf" ] || crf=34
+  cpu=1; [ "$fast" -eq 1 ] && cpu=4
+  echo "   vp9 crf $crf, cpu-used $cpu${filters:+, $filters}"
+
+  passlog="$(mktemp -t to-webm)" || die "could not create a temp file"
+  trap 'rm -f -- "$passlog"*' EXIT INT TERM
+
+  # -b:v 0 is what puts VP9 in pure constant-quality mode; without it, -crf
+  # is treated as a ceiling on a bitrate-targeted encode.
+  echo "   pass 1/2"
+  ffmpeg -v error -stats -y -i "$in" \
+    "${vf[@]+"${vf[@]}"}" \
+    -c:v libvpx-vp9 -b:v 0 -crf "$crf" -cpu-used "$cpu" \
+    -row-mt 1 -tile-columns 2 -pix_fmt yuv420p \
+    -pass 1 -passlogfile "$passlog" -an -f null /dev/null \
+    || die "❌ pass 1 failed"
+
+  echo "   pass 2/2"
+  ffmpeg -v error -stats -y -i "$in" \
+    "${vf[@]+"${vf[@]}"}" \
+    -c:v libvpx-vp9 -b:v 0 -crf "$crf" -cpu-used "$cpu" \
+    -row-mt 1 -tile-columns 2 -pix_fmt yuv420p \
+    -pass 2 -passlogfile "$passlog" \
+    "${aopts[@]}" "$out" || die "❌ pass 2 failed"
+fi
+
+echo "✅ $out  ($(size_of "$in") → $(size_of "$out"))"

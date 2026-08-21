@@ -6,7 +6,9 @@ set -u
 
 usage() {
   cat <<'EOF'
-ignore-folder — keep a folder out of Spotlight and Time Machine.
+Keep a folder out of Spotlight indexing and Time Machine. Indexing large amount 
+of files can use CPU in the background depleting battery and backing them up 
+can waste space on your storage volume.
 
   ignore-folder [-s] [-t] DIR [DIR...]
 

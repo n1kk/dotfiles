@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# git-extract-subtree — copy a subfolder of this repo into a brand new repo,
+# keeping every commit that ever touched it. The source repo is not modified.
+#
+# On PATH as git-extract-subtree, so "git extract-subtree ..." works too.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+git-extract-subtree — split a subfolder out into its own repo, with history.
+
+  git-extract-subtree NEW_REPO SUBFOLDER [PATH_IN_NEW_REPO]
+
+  NEW_REPO            where to create the new repo (relative or absolute).
+                      Must not already exist, or must be an empty directory.
+  SUBFOLDER           folder in this repo to extract. Resolved against the
+                      repo root, or against your current directory.
+  PATH_IN_NEW_REPO    where the files should live in the new repo.
+                      Omit to put them at the root.
+
+Run it from anywhere inside the source repo. Nothing in the source repo is
+changed — the new repo gets rewritten copies of the commits, so its hashes
+differ from the originals.
+
+  # my-repo/src/lib/  ->  lib-repo/  (at the root)
+  git-extract-subtree ../lib-repo src/lib
+
+  # my-repo/src/lib/  ->  lib-repo/src/
+  git-extract-subtree ../lib-repo src/lib src
+
+Uses git-filter-repo when installed (faster, and the tool git itself
+recommends); otherwise falls back to git subtree + git filter-branch, which
+gives the same result but is slower on large histories.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
+[ $# -ge 2 ] || { usage >&2; exit 1; }
+[ $# -le 3 ] || { usage >&2; die "too many arguments"; }
+
+need git
+
+new_repo="$1"
+sub="$2"
+dest="${3:-}"
+
+# ---------------------------------------------------------------------------
+# validate: we are in a repo, the subfolder exists, the target does not
+# ---------------------------------------------------------------------------
+
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  || die "not inside a git repository"
+
+src_top=$(git rev-parse --show-toplevel)
+git rev-parse --verify -q HEAD >/dev/null || die "this repo has no commits yet"
+
+sub="${sub#./}"
+sub="${sub%/}"
+dest="${dest#./}"
+dest="${dest%/}"
+dest="${dest#/}"
+[ -n "$sub" ] || die "SUBFOLDER is empty"
+
+# Accept either a repo-root-relative path or one relative to $PWD.
+if ! git cat-file -e "HEAD:$sub" 2>/dev/null; then
+  prefix=$(git rev-parse --show-prefix)
+  if [ -n "$prefix" ] && git cat-file -e "HEAD:$prefix$sub" 2>/dev/null; then
+    sub="$prefix$sub"
+  else
+    die "'$sub' is not a directory in HEAD of this repo"
+  fi
+fi
+[ "$(git cat-file -t "HEAD:$sub" 2>/dev/null)" = tree ] \
+  || die "'$sub' is a file, not a directory"
+
+if [ -e "$new_repo" ]; then
+  [ -d "$new_repo" ] || die "'$new_repo' exists and is not a directory"
+  [ -z "$(ls -A "$new_repo" 2>/dev/null)" ] || die "'$new_repo' already exists and is not empty"
+else
+  mkdir -p "$new_repo" || die "could not create '$new_repo'"
+fi
+new_abs=$(CDPATH= cd -- "$new_repo" && pwd) || die "could not resolve '$new_repo'"
+
+# Everything from here on is repo-root-relative. Pathspecs like "-- src/lib"
+# resolve against the *current directory*, so running this from a subdirectory
+# would otherwise silently match nothing.
+cd "$src_top" || die "could not enter '$src_top'"
+
+[ -n "$(git status --porcelain 2>/dev/null)" ] && \
+  echo "⚠️  uncommitted changes in the source repo will not be included"
+
+branch=$(git symbolic-ref --quiet --short HEAD || echo main)
+commits=$(git rev-list --count HEAD -- "$sub")
+[ "$commits" -gt 0 ] || die "no commits touch '$sub'"
+
+echo "📦 $sub → $new_repo${dest:+/$dest}"
+echo "   $commits commits touch this path"
+
+# ---------------------------------------------------------------------------
+# extract
+# ---------------------------------------------------------------------------
+
+if command -v git-filter-repo >/dev/null 2>&1; then
+  echo "   using git-filter-repo"
+
+  # A fresh clone, so the rewrite can never damage the source repo.
+  git clone --no-local --quiet "$src_top" "$new_abs" || die "❌ clone failed"
+
+  # --path keeps only the subfolder; --path-rename moves it. An empty
+  # right-hand side means "to the repo root".
+  ( cd "$new_abs" && git filter-repo --force --quiet \
+      --path "$sub/" --path-rename "$sub/:${dest:+$dest/}" ) \
+    || die "❌ git filter-repo failed"
+else
+  echo "   using git subtree + git filter-branch (install git-filter-repo for a faster path)"
+
+  tmp_branch="extract-subtree-$$"
+  # subtree split rewrites the subfolder's history with the folder as root.
+  # It only writes a new branch; the working tree and existing refs are left
+  # alone, and the branch is deleted below.
+  git subtree split --prefix="$sub" -b "$tmp_branch" >/dev/null 2>&1 \
+    || die "❌ git subtree split failed"
+  trap 'git branch -q -D "$tmp_branch" >/dev/null 2>&1 || true' EXIT INT TERM
+
+  git init --quiet "$new_abs" || die "❌ could not init '$new_abs'"
+  git -C "$new_abs" fetch --quiet "$src_top" "$tmp_branch" || die "❌ fetch failed"
+  git -C "$new_abs" checkout --quiet -b "$branch" FETCH_HEAD || die "❌ checkout failed"
+
+  if [ -n "$dest" ]; then
+    # Re-prefix every tree in history: rewrite the index so each entry moves
+    # under $dest. git filter-branch eval's the filter in sh, so the filter
+    # lives in its own script rather than being quoted through two layers -
+    # anything clever inline (backticks as a sed delimiter, say) gets eval'd.
+    dest_q=$(printf '%s' "$dest" | sed "s/'/'\\\\''/g")   # safe inside awk's '...'
+    helper=$(mktemp -t git-extract-subtree) || die "could not create a temp file"
+    trap 'rm -f -- "$helper"; git branch -q -D "$tmp_branch" >/dev/null 2>&1 || true' EXIT INT TERM
+    cat > "$helper" <<EOF
+git ls-files -s |
+  awk -v p='$dest_q/' '{ i = index(\$0, "\t"); print substr(\$0, 1, i-1) "\t" p substr(\$0, i+1) }' |
+  GIT_INDEX_FILE="\$GIT_INDEX_FILE.new" git update-index --index-info &&
+  mv "\$GIT_INDEX_FILE.new" "\$GIT_INDEX_FILE"
+EOF
+
+    FILTER_BRANCH_SQUELCH_WARNING=1 \
+    git -C "$new_abs" filter-branch --force --prune-empty \
+      --index-filter "sh '$helper'" HEAD >/dev/null 2>&1 \
+      || die "❌ filter-branch failed"
+
+    # filter-branch keeps the pre-rewrite refs; drop them so gc can reclaim.
+    git -C "$new_abs" for-each-ref --format='%(refname)' refs/original \
+      | while read -r ref; do git -C "$new_abs" update-ref -d "$ref"; done
+    git -C "$new_abs" reflog expire --expire=now --all >/dev/null 2>&1
+    git -C "$new_abs" gc --prune=now --quiet >/dev/null 2>&1
+  fi
+
+  git -C "$new_abs" checkout --quiet -- . 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+new_commits=$(git -C "$new_abs" rev-list --count HEAD 2>/dev/null || echo 0)
+echo "✅ $new_abs"
+echo "   $new_commits commits, branch $(git -C "$new_abs" symbolic-ref --quiet --short HEAD 2>/dev/null || echo '?')"
+echo "   add a remote and push when ready:"
+echo "     cd $new_repo && git remote add origin <url> && git push -u origin HEAD"

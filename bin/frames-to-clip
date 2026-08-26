@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# frames-to-clip — stitch a pile of stills (screenshots, renders, exported
+# frames) into a short clip, holding each frame for a fixed time.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+frames-to-clip — turn a set of image frames into a gif, mp4 or webm.
+
+  frames-to-clip [options] FRAMES... FORMAT
+
+  FRAMES     the images, either as a quoted glob or expanded by your shell —
+             both work:
+                 frames-to-clip './shot-*.png' gif
+                 frames-to-clip ./shot-*.png gif
+  FORMAT     gif, mp4 or webm (always the last argument)
+
+Frames are ordered naturally by name, so shot-2 comes before shot-10 rather
+than after it. Each frame is held for --frame-time before the next.
+
+  --frame-time MS    milliseconds per frame (default 100, i.e. 10fps)
+  --order-by-date    order by file creation time instead of by name
+  -w WIDTH           scale to WIDTH px, height follows the aspect ratio.
+                     Worth using: raw Retina screenshots make huge clips
+  -o FILE            output path (default: clip.FORMAT)
+  -h                 this help
+
+  frames-to-clip './screenshot-*.png' gif
+  frames-to-clip --frame-time 500 -w 800 './step-*.png' gif
+  frames-to-clip --order-by-date -o demo.mp4 ./frames/*.png mp4
+EOF
+}
+
+frame_time=100
+order_by_date=0
+width=""
+out=""
+
+positional=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --frame-time) frame_time="${2:-}"; shift 2 ;;
+    --order-by-date) order_by_date=1; shift ;;
+    -w) width="${2:-}"; shift 2 ;;
+    -o) out="${2:-}";   shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do positional+=("$1"); shift; done ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+
+# Need at least one frame plus the format.
+[ ${#positional[@]} -ge 2 ] || { usage >&2; exit 1; }
+
+need ffmpeg "brew install ffmpeg"
+
+case "$frame_time" in ''|*[!0-9]*) die "--frame-time wants whole milliseconds, got: $frame_time" ;; esac
+[ "$frame_time" -gt 0 ] || die "--frame-time must be greater than 0"
+[ -n "$width" ] && case "$width" in ''|*[!0-9]*) die "-w wants a whole number of pixels, got: $width" ;; esac
+
+# The format is always last; everything before it is frames. That way a glob
+# the shell already expanded and a quoted one both land here correctly.
+last=$(( ${#positional[@]} - 1 ))
+format="${positional[$last]}"
+frames=("${positional[@]:0:$last}")
+
+case "$format" in
+  gif|mp4|webm) ;;
+  *) die "FORMAT must be gif, mp4 or webm (got: $format)" ;;
+esac
+
+# A single argument that is not a real file is a glob the shell left alone
+# (quoted, or nothing matched) - expand it here.
+if [ ${#frames[@]} -eq 1 ] && [ ! -e "${frames[0]}" ]; then
+  pattern="${frames[0]}"
+  shopt -s nullglob
+  # shellcheck disable=SC2206
+  frames=( $pattern )
+  shopt -u nullglob
+  [ ${#frames[@]} -gt 0 ] || die "no files match: $pattern"
+fi
+
+for f in "${frames[@]}"; do
+  [ -f "$f" ] || die "not a file: $f"
+done
+
+[ -n "$out" ] || out="clip.$format"
+
+# ---------------------------------------------------------------------------
+# order the frames
+# ---------------------------------------------------------------------------
+
+ordered=()
+if [ "$order_by_date" -eq 1 ]; then
+  # %B is the birth time; fall back to mtime on filesystems that lack one.
+  while IFS= read -r line; do
+    ordered+=("${line#*$'\t'}")
+  done < <(
+    for f in "${frames[@]}"; do
+      ts=$(stat -f %B "$f" 2>/dev/null || stat -f %m "$f")
+      printf '%s\t%s\n' "$ts" "$f"
+    done | sort -n -k1,1
+  )
+else
+  # -V sorts shot-2 before shot-10, which plain sort gets backwards
+  while IFS= read -r line; do
+    ordered+=("$line")
+  done < <(printf '%s\n' "${frames[@]}" | sort -V)
+fi
+
+count=${#ordered[@]}
+total=$(awk -v n="$count" -v ms="$frame_time" 'BEGIN { printf "%.1f", n * ms / 1000 }')
+echo "🎬 $count frames × ${frame_time}ms = ${total}s → $out"
+[ "$order_by_date" -eq 1 ] && echo "   ordered by creation date" || echo "   ordered by name"
+
+# ---------------------------------------------------------------------------
+# build the concat list
+# ---------------------------------------------------------------------------
+
+secs=$(awk -v ms="$frame_time" 'BEGIN { printf "%.6f", ms / 1000 }')
+list=$(mktemp -t frames-to-clip) || die "could not create a temp file"
+palette="$list.png"
+trap 'rm -f -- "$list" "$palette"' EXIT INT TERM
+
+for f in "${ordered[@]}"; do
+  abs=$(CDPATH= cd -- "$(dirname -- "$f")" && printf '%s/%s' "$(pwd)" "$(basename -- "$f")")
+  # concat wants single-quoted paths, with ' written as '\''
+  printf "file '%s'\nduration %s\n" "${abs//\'/\'\\\'\'}" "$secs" >> "$list"
+done
+# The concat demuxer ignores the duration of the final entry, so the last frame
+# would flash by. Repeating it without a duration gives it its full time.
+last_frame="${ordered[$((count - 1))]}"
+abs=$(CDPATH= cd -- "$(dirname -- "$last_frame")" && printf '%s/%s' "$(pwd)" "$(basename -- "$last_frame")")
+printf "file '%s'\n" "${abs//\'/\'\\\'\'}" >> "$list"
+
+fps="1000/$frame_time"
+# The repeated last entry above makes the final frame render, but it also runs
+# past the intended length - trim to exactly count x frame-time.
+duration=$(awk -v n="$count" -v ms="$frame_time" 'BEGIN { printf "%.6f", n * ms / 1000 }')
+
+# ---------------------------------------------------------------------------
+# encode
+# ---------------------------------------------------------------------------
+
+if [ -n "$width" ]; then
+  scale="scale=$width:-2:flags=lanczos"
+else
+  # h264 and vp9 reject odd dimensions, and screenshots often have them
+  scale="scale=trunc(iw/2)*2:trunc(ih/2)*2"
+fi
+
+case "$format" in
+  gif)
+    # Two-pass palette, as in to-gif: a palette built from these frames beats
+    # the default 216-color web palette by a mile.
+    #
+    # stats_mode=full, NOT the diff mode to-gif uses. diff weights only pixels
+    # that changed since the previous frame, which suits video over a static
+    # background - but here consecutive frames are unrelated stills where
+    # everything changes, and diff was observed dropping a color that appeared
+    # in just one frame, remapping it to the nearest survivor.
+    [ -n "$width" ] && scale="scale=$width:-1:flags=lanczos" || scale="null"
+    filters="fps=$fps,$scale"
+    ffmpeg -v error -y -f concat -safe 0 -i "$list" \
+      -vf "$filters,palettegen=stats_mode=full" "$palette" \
+      || die "❌ palette pass failed"
+    ffmpeg -v error -y -f concat -safe 0 -i "$list" -i "$palette" \
+      -lavfi "$filters,paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
+      -t "$duration" -loop 0 "$out" || die "❌ encode failed"
+    ;;
+  mp4)
+    ffmpeg -v error -y -f concat -safe 0 -i "$list" \
+      -vf "fps=$fps,$scale" \
+      -c:v libx264 -profile:v high -crf 20 -preset slow -pix_fmt yuv420p \
+      -t "$duration" -movflags +faststart "$out" || die "❌ encode failed"
+    ;;
+  webm)
+    ffmpeg -v error -y -f concat -safe 0 -i "$list" \
+      -vf "fps=$fps,$scale" \
+      -c:v libvpx-vp9 -b:v 0 -crf 34 -row-mt 1 -pix_fmt yuv420p \
+      -t "$duration" "$out" || die "❌ encode failed"
+    ;;
+esac
+
+echo "✅ $out  ($(du -h "$out" | cut -f1 | tr -d ' '))"

@@ -20,6 +20,8 @@ P_GIT_UNSTAGED_FILES_COLOR="blue"
 P_GIT_UNSTAGED_FILES_SYMBOL=" "
 P_GIT_UNTRACKED_FILES_COLOR="red"
 P_GIT_UNTRACKED_FILES_SYMBOL=" "
+P_GIT_WORKTREE_COLOR="$P_GIT_BRANCH_COLOR"   # its own setting, same as the branch for now
+P_GIT_WORKTREE_SYMBOL=""                     # e.g. " " or "󰙅 " if you want an icon
 P_PATH_COLOR="cyan"
 P_PATH_SYMBOL=" "
 P_CARET_SYMBOL=""
@@ -126,12 +128,17 @@ precmd() {
   # on the line above it — so the part that grows without bound gets a line to
   # itself. Nothing to do in single-line mode, where SEP is empty, or when
   # there is no git/stack half to keep behind.
+  p_git_worktree                          # sets P_GIT_WT, empty outside a worktree
   local mid_path="${P_USER}${P_HOST} ${P_PATH}"
-  local mid_info="${vcs_info_msg_0_}${P_JS}"
+  local mid_info="${P_GIT_WT}${vcs_info_msg_0_}${P_JS}"
   P_MID="${mid_path} ${mid_info}"
   if [[ -n "$SEP" && $P_WRAP -ne 0 && -n "$mid_info" ]]; then
+    # Each fallback is tested numerically, not with :- , because COLUMNS is
+    # often set to 0 rather than left unset when there is no terminal — and a
+    # limit of 0 would wrap every prompt.
     local limit=$P_WRAP_AT
-    (( limit > 0 )) || limit=${COLUMNS:-80}
+    (( limit > 0 )) || limit=$COLUMNS
+    (( limit > 0 )) || limit=80
     p_width "$P_MID"
     (( REPLY > limit )) && P_MID="${mid_info}${SEP}${mid_path}"
   fi
@@ -196,6 +203,31 @@ p_width() {
   setopt local_options extended_glob
   local s=${(%%)1}
   REPLY=${(m)#${s//$'\e'\[[0-9;]#m/}}
+}
+
+# In a linked worktree, ".git" is a FILE pointing back at the main repo:
+#     gitdir: /path/to/my-repo/.git/worktrees/<name>
+# so the main repo can be named without running git at all. The "/worktrees/"
+# segment is what tells it apart from a submodule, whose .git file points at
+# ".git/modules/" instead. $(<file) is read by the shell, so this walk costs
+# stat calls and no forks.
+p_git_worktree() {
+  P_GIT_WT=""
+  local dir=$PWD content main
+  while true; do
+    if [[ -f $dir/.git ]]; then
+      content=$(<"$dir/.git")
+      content=${content#gitdir: }
+      if [[ $content == */.git/worktrees/* ]]; then
+        main=${content%/.git/worktrees/*}
+        P_GIT_WT="%F{${P_GIT_WORKTREE_COLOR}}${P_GIT_WORKTREE_SYMBOL}[${main:t}]%f "
+      fi
+      return 0
+    fi
+    [[ -d $dir/.git ]] && return 0        # the main worktree: nothing to show
+    [[ $dir == / ]] && return 0
+    dir=${dir:h}
+  done
 }
 
 p_time_took_start() {

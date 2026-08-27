@@ -40,6 +40,8 @@ P_EXIT_OK_COLOR="green"
 P_EXIT_ERR_SYMBOL="✗ "     #
 P_EXIT_ERR_COLOR="red"
 P_NEW_LINE_CHAR=$'\n'
+P_WRAP=1        # 0 disables wrapping; the middle line then always stays one line
+P_WRAP_AT=0     # 0 measures against the terminal width, or set a fixed column count
 
 autoload -Uz vcs_info
 zstyle ':vcs_info:*' check-for-changes true
@@ -119,13 +121,28 @@ precmd() {
   # status line above the prompt: [ <exit> <elapsed> ]
   P_PRE_PROMPT="[ ${P_EXITCODE} %F{${P_TIME_TOOK_COLOR}}${P_TIME_TOOK}%f ]${SEP}"
 
+  # The middle line is path + git + stack. When that will not fit, the path
+  # drops onto its own line directly above the input, leaving git and the stack
+  # on the line above it — so the part that grows without bound gets a line to
+  # itself. Nothing to do in single-line mode, where SEP is empty, or when
+  # there is no git/stack half to keep behind.
+  local mid_path="${P_USER}${P_HOST} ${P_PATH}"
+  local mid_info="${vcs_info_msg_0_}${P_JS}"
+  P_MID="${mid_path} ${mid_info}"
+  if [[ -n "$SEP" && $P_WRAP -ne 0 && -n "$mid_info" ]]; then
+    local limit=$P_WRAP_AT
+    (( limit > 0 )) || limit=${COLUMNS:-80}
+    p_width "$P_MID"
+    (( REPLY > limit )) && P_MID="${mid_info}${SEP}${mid_path}"
+  fi
+
   P_POST_PROMPT="${vcs_info_msg_1_}"
   if [[ -n "$P_POST_PROMPT" ]]; then
     P_POST_PROMPT="${SEP}${P_POST_PROMPT}"
   fi
 
   setopt PROMPT_SUBST
-  PROMPT='${P_PRE_PROMPT}${P_USER}${P_HOST} ${P_PATH} ${vcs_info_msg_0_}${P_JS}${P_POST_PROMPT} ${P_INPUT_CHAR}'
+  PROMPT='${P_PRE_PROMPT}${P_MID}${P_POST_PROMPT} ${P_INPUT_CHAR}'
 }
 
 # Asking node/npm for their version means starting node - npm -v alone is a
@@ -169,6 +186,16 @@ p_npm_v() {
     fi
   fi
   P_NPM_V="%F{$color}${symbol}%f ${p_pkg_v_cache}"
+}
+
+# Sets REPLY to how wide a prompt string will actually render: prompt escapes
+# expanded, SGR colour codes removed (they occupy no columns), and counted with
+# (m) so a double-width glyph counts as two. No subshell — this runs on every
+# prompt.
+p_width() {
+  setopt local_options extended_glob
+  local s=${(%%)1}
+  REPLY=${(m)#${s//$'\e'\[[0-9;]#m/}}
 }
 
 p_time_took_start() {

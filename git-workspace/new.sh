@@ -16,8 +16,12 @@ the branch: a repo at ~/code/my-repo with branch feature/login gives
 
   BRANCH   checked out if it already exists locally or on origin, otherwise
            created fresh
-  SOURCE   starting point for a new branch (default: the repo's default
-           branch — origin/HEAD, or origin/main, or origin/master)
+  SOURCE   starting point for a new branch. Defaults to the branch of the
+           worktree you are standing in, so spinning a second branch out of
+           one in progress keeps its work; from the main checkout it is the
+           repo's default branch (origin/HEAD, origin/main, origin/master).
+           The new folder is always placed beside the main repo, whichever
+           worktree you run this from.
 
 Once the worktree exists, local files are copied in, dependencies installed
 and the folder opened. Each step is driven by an environment variable, so
@@ -196,7 +200,7 @@ cmd_run() {
     git worktree add --track -b "$branch" "$path" "origin/$branch" \
       || die "❌ could not create worktree"
   else
-    [ -n "$source" ] || source=$(gw_default_ref)
+    [ -n "$source" ] || source=$(gw_default_source)
     git rev-parse --verify --quiet "$source" >/dev/null \
       || die "source '$source' does not exist"
     echo "🌱 $branch (new, from $source) → $path"

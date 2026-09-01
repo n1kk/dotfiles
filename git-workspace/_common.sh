@@ -51,6 +51,26 @@ gw_default_ref() {
   git rev-parse --abbrev-ref HEAD
 }
 
+# Are we standing in a linked worktree rather than the main checkout?
+gw_in_worktree() {
+  local here
+  here=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ -n "$here" ] && [ "$here" != "$(gw_main_worktree)" ]
+}
+
+# Where a new branch should start when no source was given. Branching off the
+# worktree you are standing in keeps its work, which is almost always what you
+# want when spinning a second branch out of one in progress. Falls back to the
+# default branch from the main checkout, or from a detached worktree.
+gw_default_source() {
+  local branch
+  if gw_in_worktree; then
+    branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null)
+    [ -n "$branch" ] && { printf '%s' "$branch"; return; }
+  fi
+  gw_default_ref
+}
+
 # Emits "<path>\t<branch>" for every worktree except the main one. Detached
 # worktrees come through with an empty branch.
 gw_other_worktrees() {

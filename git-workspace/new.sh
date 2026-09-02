@@ -36,9 +36,14 @@ must be exported, not merely set):
                  wholly-ignored folder are skipped. Set empty to copy nothing.
 
                  Separately, any ignored folder holding a .gitignore of
-                 "**/*" is copied whole — that marker is what separates local
-                 state worth keeping (generated code, local config) from
-                 rebuildable output like node_modules and build/.
+                 "**/*" is brought across whole — that marker is what
+                 separates local state worth keeping (generated code, local
+                 config) from rebuildable output like node_modules and build/.
+                 Such a folder is symlinked when the repo's ignore rules also
+                 match a symlink, so edits persist in the main repo and
+                 outlive the branch; otherwise it is copied. Note that a rule
+                 written "<dir>/" matches only a real directory, so writing it
+                 as "<dir>" is what buys you the link.
 
   GW_POST_CMD    command to run inside the new worktree. Unset means: work
                  out the package manager from the lockfile and install —
@@ -108,20 +113,37 @@ EOF
 # marker is what distinguishes deliberately self-contained local state
 # (generated code, local config) from output you can rebuild: node_modules and
 # build/ are ignored too, but carry no such file, so they are left behind.
-gw_copy_ignored_dirs() {
+#
+# A symlink is preferred: edits then land in the main repo and outlive the
+# branch, instead of dying with the worktree. It is only safe when the repo's
+# own ignore rules match the link itself — git sees a symlink as a file, so a
+# rule written "<dir>/" matches the real folder but never the link, and the
+# link's inner .gitignore is unreachable because git refuses to follow it.
+# Instead of guessing at the pattern, make the link and ask git; if it would
+# show up as untracked, fall back to copying.
+gw_share_ignored_dirs() {
   local main="$1" dest="$2" d
   while IFS= read -r d; do
     [ -n "$d" ] || continue
     d="${d%/}"
     [ -f "$main/$d/.gitignore" ] || continue
     grep -q '\*\*/\*' "$main/$d/.gitignore" 2>/dev/null || continue
-    if [ -e "$dest/$d" ]; then
+    if [ -e "$dest/$d" ] || [ -L "$dest/$d" ]; then
       echo "   skipped $d/ (already in the worktree)"
       continue
     fi
     mkdir -p "$(dirname -- "$dest/$d")"
+
+    if ln -s "$main/$d" "$dest/$d" 2>/dev/null \
+       && ( cd "$dest" && git check-ignore -q "$d" 2>/dev/null ); then
+      echo "   linked $d/ → $main/$d (edits persist in the main repo)"
+      continue
+    fi
+
+    # Only ever remove the link, never what it points at.
+    [ -L "$dest/$d" ] && rm -f -- "$dest/$d"
     cp -R -p "$main/$d" "$dest/$d" 2>/dev/null \
-      && echo "   copied $d/ (self-ignored folder)" \
+      && echo "   copied $d/ (a symlink here would show as untracked)" \
       || echo "   ⚠️  could not copy $d/"
   done < <( gw_ignored_dirs "$main" )
 }
@@ -210,7 +232,7 @@ cmd_run() {
       || die "❌ could not create worktree"
   fi
 
-  gw_copy_ignored_dirs "$main" "$path"
+  gw_share_ignored_dirs "$main" "$path"
   gw_copy_globs "$main" "$path"
   gw_post_cmd "$path"
   gw_ignore_node_modules "$path"

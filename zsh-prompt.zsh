@@ -46,6 +46,13 @@ P_WRAP=1        # 0 disables wrapping; the middle line then always stays one lin
 P_WRAP_AT=0     # 0 measures against the terminal width, or set a fixed column count
 
 autoload -Uz vcs_info
+# Registered through add-zsh-hook rather than defined as precmd/preexec
+# directly: those are plain functions, so whoever is sourced last silently
+# wins. Hooks append to $precmd_functions instead, so this file coexists with
+# anything else that wants the same hook, and where it sits in .zshrc stops
+# mattering. add-zsh-hook ignores a name it has already registered, so
+# re-sourcing this file is harmless.
+autoload -Uz add-zsh-hook
 zstyle ':vcs_info:*' check-for-changes true
 zstyle ':vcs_info:git:*' stagedstr "%F{${P_GIT_STAGED_FILES_COLOR}}${P_GIT_STAGED_FILES_SYMBOL}%f"
 zstyle ':vcs_info:git:*' unstagedstr "%F{${P_GIT_UNSTAGED_FILES_COLOR}}${P_GIT_UNSTAGED_FILES_SYMBOL}%f"
@@ -76,11 +83,11 @@ zstyle ':vcs_info:git:*' actionformats "%F{${P_GIT_BRANCH_COLOR}}${P_GIT_BRANCH_
 # or type P_SINGLELINE=1 in terminal to enable for this session only
 export P_SINGLELINE=0
 
-preexec() {
+p_preexec() {
   p_time_took_start
 }
 
-precmd() {
+p_precmd() {
   # Stop the clock before anything else in here runs: vcs_info shells out to
   # git, and whatever precmd spends is not part of the command you just ran.
   p_time_took_end
@@ -261,3 +268,6 @@ p_time_took_end() {
 
   P_TIME_TOOK="${P_TIME_TOOK_SYMBOL}${elapsed_formatted}"
 }
+
+add-zsh-hook preexec p_preexec
+add-zsh-hook precmd  p_precmd

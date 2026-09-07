@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# git-backup — push a repo (or every repo under here) to a backup remote,
+# snapshotting uncommitted work on the way.
+#
+# On PATH as git-backup, so "git backup" works too.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+git-backup — mirror repos to a backup remote, work in progress included.
+
+  git-backup [-n] [-y] [URL]
+
+  URL   where to push. Falls back to $MIRROR_URL, so normally you export that
+        once in .zshrc and just run "git-backup".
+        Ending in ".git" it is used as the complete remote URL.
+        Otherwise it is a base, and each repo goes to URL/<folder>.
+  -n    dry run: report what would happen, push nothing
+  -y    assume yes when asked to walk a folder
+  -h    this help
+
+Run inside a repo, it backs up that repo. Run anywhere else, it offers to walk
+the folder and back up every repo below it — outermost only, so submodules are
+left to their own remotes.
+
+For each repo:
+
+  * the remote is whichever one already points at the target URL, whatever it
+    is called; otherwise a remote named "mirror" is added
+  * the URL is checked before pushing; unreachable ones are reported and the
+    walk carries on
+  * all branches and tags are pushed
+  * uncommitted work is snapshotted with "git stash create", stored so it
+    shows up in "git stash list", and pushed as a branch WIP-dd-mm-yy-hh-mm.
+    Your files are never touched — nothing is reverted to take the snapshot
+
+Statuses: up to date, synced, backed-up, skipped, failed.
+
+Untracked files are NOT in a git stash — the snapshot covers tracked changes
+only — so they are counted and reported rather than quietly missed.
+
+Credentials are sorted out once per run: an https URL gets the keychain
+credential helper, an ssh URL gets a key loaded into the agent from the
+keychain. $MIRROR_KEY names the key to unlock if the agent has none.
+
+To use a different remote for one repo, export MIRROR_URL from that repo's
+own .dotfiles/ — the shell picks it up when you cd in.
+
+  export MIRROR_URL=git@backup.example.com:mirrors   # in .zshrc
+  git-backup
+  git-backup -n
+  git-backup /Volumes/backup/git
+EOF
+}
+
+dry=0
+assume_yes=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) dry=1; shift ;;
+    -y|--yes) assume_yes=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+[ $# -le 1 ] || { usage >&2; die "too many arguments"; }
+
+need git
+
+url="${1:-${MIRROR_URL:-}}"
+[ -n "$url" ] || { usage >&2; die "no URL given and MIRROR_URL is not set"; }
+url="${url%/}"
+
+stamp=$(date +WIP-%d-%m-%y-%H-%M)
+
+# ---------------------------------------------------------------------------
+# credentials, once for the whole run
+# ---------------------------------------------------------------------------
+
+# ssh-add talks to the agent daemon over $SSH_AUTH_SOCK, so it works fine from
+# here. Only *starting* an agent would need to export into the calling shell,
+# which a child process cannot do — so that case prints instructions instead.
+ensure_auth() {
+  case "$url" in
+    https://*)
+      git config --global credential.helper >/dev/null 2>&1 && return 0
+      git config --global credential.helper osxkeychain \
+        && echo "🔑 enabled the osxkeychain credential helper"
+      ;;
+    *://*|*@*:*)
+      ssh-add -l >/dev/null 2>&1 && return 0
+      if [ -z "${SSH_AUTH_SOCK:-}" ]; then
+        echo "⚠️  no ssh-agent for this shell — start one and re-run:" >&2
+        echo '      eval "$(ssh-agent -s)"' >&2
+        return 0
+      fi
+      ssh-add --apple-load-keychain >/dev/null 2>&1
+      ssh-add -l >/dev/null 2>&1 && { echo "🔑 loaded ssh key from the keychain"; return 0; }
+      if [ -n "${MIRROR_KEY:-}" ] && [ -f "$MIRROR_KEY" ]; then
+        echo "🔑 unlocking $(basename -- "$MIRROR_KEY"), remembered in the keychain afterwards"
+        ssh-add --apple-use-keychain "$MIRROR_KEY" || return 1
+      else
+        echo "⚠️  the ssh-agent holds no keys. Add one (asks once, then remembered):" >&2
+        echo "      ssh-add --apple-use-keychain ~/.ssh/id_ed25519" >&2
+        echo "   or set MIRROR_KEY to the key to use." >&2
+      fi
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# what to back up
+# ---------------------------------------------------------------------------
+
+repos=()
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  repos=("$(git rev-parse --show-toplevel)")
+  root=$(dirname -- "${repos[0]}")
+  single=1
+else
+  single=0
+  echo "Not a git repository."
+  if [ "$assume_yes" -eq 0 ]; then
+    confirm "Back up every git repo under $PWD?" || { echo "Aborted."; exit 1; }
+  fi
+  root=$PWD
+  last=""
+  while IFS= read -r gitpath; do
+    repo=$(dirname -- "$gitpath")
+    # Guard on $last: unquoted-empty makes the pattern "/*", which matches
+    # every absolute path and would drop all of them.
+    if [ -n "$last" ]; then
+      case "$repo" in "$last"/*) continue ;; esac
+    fi
+    repos+=("$repo")
+    last="$repo"
+  done < <(find "$root" -name .git \( -type d -o -type f \) -prune -print 2>/dev/null | sort)
+
+  if [ ${#repos[@]} -eq 0 ]; then
+    echo "No git repos found."
+    exit 0
+  fi
+fi
+
+# A ".git" URL names one specific repo, so it cannot stand in for a folder
+# full of them.
+if [ "$single" -eq 0 ]; then
+  case "$url" in
+    *.git) die "$url ends in .git, which names a single repo — give a base URL to back up a folder" ;;
+  esac
+fi
+
+echo "🗄  ${#repos[@]} repo(s) → $url"
+[ "$dry" -eq 1 ] && echo "   (dry run)"
+ensure_auth
+echo
+
+# ---------------------------------------------------------------------------
+# per repo
+# ---------------------------------------------------------------------------
+
+report() { printf '  %-11s %s%s\n' "$1" "$2" "${3:+   $3}"; }
+
+count_ok=0 count_sync=0 count_backup=0 count_skip=0 count_fail=0
+
+for repo in "${repos[@]}"; do
+  rel="${repo#"$root"/}"
+  [ "$rel" = "$repo" ] && rel=$(basename -- "$repo")
+
+  if [ "$(git -C "$repo" rev-parse --is-bare-repository 2>/dev/null)" = true ]; then
+    report skipped "$rel" "(bare)"; count_skip=$((count_skip + 1)); continue
+  fi
+  if ! git -C "$repo" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    report skipped "$rel" "(no commits)"; count_skip=$((count_skip + 1)); continue
+  fi
+
+  case "$url" in
+    *.git) target_url="$url" ;;                       # already a full URL
+    *)     target_url="$url/$(basename -- "$repo")" ;;
+  esac
+
+  # Check the far end before doing anything, so an unreachable remote is
+  # reported as such rather than surfacing as a confusing push failure.
+  if ! reach=$(git -C "$repo" ls-remote "$target_url" 2>&1 >/dev/null); then
+    why=$(printf '%s' "$reach" | grep -m1 -E '^(fatal|error|remote):' \
+          || printf '%s' "$reach" | grep -v '^$' | tail -1)
+    report failed "$rel" "${why:-unreachable: $target_url}"
+    count_fail=$((count_fail + 1))
+    continue
+  fi
+
+  # An existing remote pointing at that URL wins, whatever it is named.
+  remote=$(git -C "$repo" remote -v 2>/dev/null \
+    | awk -v u="$target_url" '$3=="(push)" && $2==u {print $1; exit}')
+
+  note=""
+  if [ -n "$remote" ]; then
+    target="$remote"
+  elif [ "$dry" -eq 1 ]; then
+    note="(would add mirror)"
+    target="$target_url"
+  elif git -C "$repo" remote get-url mirror >/dev/null 2>&1; then
+    note="(mirror re-pointed)"
+    git -C "$repo" remote set-url mirror "$target_url"
+    target=mirror
+  else
+    note="(mirror added)"
+    git -C "$repo" remote add mirror "$target_url"
+    target=mirror
+  fi
+
+  # Snapshot uncommitted work first, so a failing push cannot lose it.
+  dirty=""
+  untracked=$(git -C "$repo" ls-files --others --exclude-standard 2>/dev/null | grep -c . || true)
+  stash_sha=""
+  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    if [ "$dry" -eq 1 ]; then
+      dirty="would stash $stamp"
+    else
+      stash_sha=$(git -C "$repo" stash create "$stamp" 2>/dev/null)
+      if [ -n "$stash_sha" ]; then
+        # Two runs in the same minute share a stamp; don't pile up duplicates.
+        git -C "$repo" stash list 2>/dev/null | grep -q ": $stamp\$" \
+          || git -C "$repo" stash store -m "$stamp" "$stash_sha" 2>/dev/null
+        dirty="$stamp"
+      fi
+    fi
+  fi
+  [ "$untracked" -gt 0 ] && note="${note:+$note }($untracked untracked not stashed)"
+
+  # Branches and tags are judged separately: a repo with no tags always
+  # reports "Everything up-to-date" for the tag push, which would otherwise
+  # mask branches that really were transferred.
+  changed=0
+  if [ "$dry" -eq 1 ]; then
+    out=$(git -C "$repo" push --all --dry-run "$target" 2>&1); rc=$?
+    tagout=""; trc=0
+  else
+    out=$(git -C "$repo" push --all "$target" 2>&1); rc=$?
+    tagout=$(git -C "$repo" push --tags "$target" 2>&1); trc=$?
+    if [ -n "$stash_sha" ]; then
+      # Forced: the stamp repeats within a minute, and a WIP ref is ours.
+      git -C "$repo" push --force "$target" "$stash_sha:refs/heads/$stamp" >/dev/null 2>&1 \
+        || note="${note:+$note }(stash push failed)"
+    fi
+  fi
+
+  if [ "$rc" -ne 0 ] || [ "$trc" -ne 0 ]; then
+    why=$(printf '%s\n%s' "$out" "$tagout" | grep -m1 -E '^(fatal|error|remote):' \
+          || printf '%s\n%s' "$out" "$tagout" | grep -v '^$' | tail -1)
+    report failed "$rel" "$why"
+    count_fail=$((count_fail + 1))
+    continue
+  fi
+
+  printf '%s' "$out"    | grep -q 'Everything up-to-date' || changed=1
+  printf '%s' "$tagout" | grep -q 'Everything up-to-date' || [ -z "$tagout" ] || changed=1
+
+  if [ -n "$dirty" ]; then
+    report backed-up "$rel" "${dirty}${note:+ $note}"
+    count_backup=$((count_backup + 1))
+  elif [ "$changed" -eq 1 ]; then
+    report synced "$rel" "$note"
+    count_sync=$((count_sync + 1))
+  else
+    report "up to date" "$rel" "$note"
+    count_ok=$((count_ok + 1))
+  fi
+done
+
+echo
+echo "📊 ${#repos[@]} repo(s): $count_ok up to date, $count_sync synced, $count_backup backed-up, $count_skip skipped, $count_fail failed"
+[ "$count_fail" -eq 0 ]

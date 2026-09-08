@@ -24,6 +24,16 @@ P_GIT_WORKTREE_COLOR="$P_GIT_BRANCH_COLOR"   # its own setting, same as the bran
 P_GIT_WORKTREE_SYMBOL=""                     # e.g. " " or "󰙅 " if you want an icon
 P_PATH_COLOR="cyan"
 P_PATH_SYMBOL=" "
+# The sub-path on the input line gets its own blue, distinct from the path
+# above so the two read as related but not the same field. 256-colour
+# terminals get a proper azure; anything else falls back to plain blue, since
+# %F{39} on an 8-colour terminal emits nonsense rather than degrading.
+# Other shades worth trying: 33 deeper, 67 muted, 75/111 lighter, 45 toward cyan.
+if [[ $TERM == *256color* || $TERM == *direct* || -n $COLORTERM ]]; then
+  P_GIT_SUBNAV_COLOR="39"
+else
+  P_GIT_SUBNAV_COLOR="blue"
+fi
 P_CARET_SYMBOL=""
 P_SHOW_USER=0
 P_USER_SYMBOL=" "
@@ -42,6 +52,8 @@ P_EXIT_OK_COLOR="green"
 P_EXIT_ERR_SYMBOL="✗ "     #
 P_EXIT_ERR_COLOR="red"
 P_NEW_LINE_CHAR=$'\n'
+P_GIT_SUBNAV=1  # in a repo, show the repo folder as the path and put the part
+                # below it on the input line. 0 keeps the whole path up top
 P_WRAP=1        # 0 disables wrapping; the middle line then always stays one line
 P_WRAP_AT=0     # 0 measures against the terminal width, or set a fixed column count
 
@@ -96,12 +108,33 @@ p_precmd() {
 
   SEP="$P_NEW_LINE_CHAR"
   if [[ $P_SINGLELINE -ne 0 ]]; then SEP=""; fi
+  # Inside a repo the path stops at the repo folder and everything below it
+  # moves down to the input line: the top line stays a stable "which project am
+  # I in", and the part that changes as you move around sits where you type.
+  # Must come before P_INPUT_CHAR, which embeds P_SUBPATH — computing it after
+  # would leave the input line one directory behind.
+  p_git_worktree                          # sets P_GIT_WT and P_GIT_ROOT
+  P_SUBPATH=""
+  if [[ $P_GIT_SUBNAV -ne 0 && -n $P_GIT_ROOT ]]; then
+    local root_disp=${P_GIT_ROOT/#${HOME:A}/\~}
+    # A literal path, unlike %~, so any % in it has to be escaped or prompt
+    # expansion would read it as an escape of its own.
+    P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}${root_disp//\%/%%}%f"
+    [[ $PWD != $P_GIT_ROOT ]] && P_SUBPATH=${PWD#$P_GIT_ROOT/}
+  else
+    P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}%~%f"
+  fi
+
   # Always show the exit code: green check + 0 on success, red cross + the code
   # otherwise. %(?...) is resolved at render time, so it still sees the real
   # exit status even though vcs_info has run since.
   P_EXITCODE="%(?.%F{${P_EXIT_OK_COLOR}}${P_EXIT_OK_SYMBOL}0%f.%F{${P_EXIT_ERR_COLOR}}${P_EXIT_ERR_SYMBOL}%?%f)"
   # red input char and username for priviledged mode as a warning
-  P_INPUT_CHAR="${SEP}%(!.%F{red}#%f.${P_CARET_SYMBOL} )"
+  # Built up first rather than inline: a ${VAR:+…} whose replacement contains
+  # %F{…} nests braces inside the expansion, and zsh matches the wrong one.
+  local sub_disp=""
+  [[ -n $P_SUBPATH ]] && sub_disp="%F{${P_GIT_SUBNAV_COLOR}}${P_SUBPATH//\%/%%}%f "
+  P_INPUT_CHAR="${SEP}${sub_disp}%(!.%F{red}#%f.${P_CARET_SYMBOL} )"
   
   if [[ $P_SHOW_USER -ne 0 ]]; then 
     P_USER="%F{%(!.red.green)}${P_USER_SYMBOL}%n%f"; 
@@ -111,7 +144,6 @@ p_precmd() {
     P_HOST="%F{blue} ${P_HOST_SYMBOL} %m%f"
   fi
   
-  P_PATH="%F{${P_PATH_COLOR}}${P_PATH_SYMBOL}%~%f"
   P_GIT="${vcs_info_msg_0_}"
 
   # Only a JS project cares about these, and skipping them elsewhere also skips
@@ -135,7 +167,6 @@ p_precmd() {
   # on the line above it — so the part that grows without bound gets a line to
   # itself. Nothing to do in single-line mode, where SEP is empty, or when
   # there is no git/stack half to keep behind.
-  p_git_worktree                          # sets P_GIT_WT, empty outside a worktree
   local mid_path="${P_USER}${P_HOST} ${P_PATH}"
   local mid_info="${P_GIT_WT}${vcs_info_msg_0_}${P_JS}"
   P_MID="${mid_path} ${mid_info}"
@@ -220,9 +251,11 @@ p_width() {
 # stat calls and no forks.
 p_git_worktree() {
   P_GIT_WT=""
+  P_GIT_ROOT=""
   local dir=$PWD content main
   while true; do
     if [[ -f $dir/.git ]]; then
+      P_GIT_ROOT=$dir
       content=$(<"$dir/.git")
       content=${content#gitdir: }
       if [[ $content == */.git/worktrees/* ]]; then
@@ -231,7 +264,10 @@ p_git_worktree() {
       fi
       return 0
     fi
-    [[ -d $dir/.git ]] && return 0        # the main worktree: nothing to show
+    if [[ -d $dir/.git ]]; then           # the main worktree: no marker to show
+      P_GIT_ROOT=$dir
+      return 0
+    fi
     [[ $dir == / ]] && return 0
     dir=${dir:h}
   done

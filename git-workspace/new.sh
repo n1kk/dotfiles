@@ -203,6 +203,14 @@ gw_open_editor() {
   $cmd "$dest" >/dev/null 2>&1 || echo "   ⚠️  could not open $dest"
 }
 
+# Both arguments are branches: the first is often new, but checking out an
+# existing one is just as common, and SOURCE is always an existing ref.
+cmd_complete() {
+  case "$1" in
+    1|2) git for-each-ref --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null ;;
+  esac
+}
+
 cmd_run() {
   local branch="${1:-}" source="${2:-}"
   [ -n "$branch" ] || { cmd_usage >&2; die "BRANCH is required"; }

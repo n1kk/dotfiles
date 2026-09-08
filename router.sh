@@ -72,6 +72,24 @@ router_main() {
 
   case "$cmd" in
     -h|--help|help|'') router_usage "$name" "$tagline" "$dir"; return 0 ;;
+
+    # Hidden, for the shell completion in .completion.sh. Kept here rather
+    # than duplicated in zsh so the command list has one source: the same
+    # "# summary:" headers the usage text is built from.
+    --complete-commands)
+      router_commands "$dir" | awk -F'\t' '{ print $1 ":" $2 }'
+      return 0 ;;
+
+    # --complete-args <subcommand> <arg-index> — a command file that wants to
+    # complete its own arguments defines cmd_complete; one without simply
+    # prints nothing and the shell falls back to file completion.
+    --complete-args)
+      local sub="${1:-}" idx="${2:-1}" cfile
+      cfile=$(router_resolve "$dir" "$sub") || return 0
+      # shellcheck source=/dev/null
+      . "$cfile"
+      command -v cmd_complete >/dev/null 2>&1 && cmd_complete "$idx"
+      return 0 ;;
   esac
 
   file=$(router_resolve "$dir" "$cmd") || {

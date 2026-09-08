@@ -19,12 +19,33 @@ nm_find() {
   find -s "$1" \( -type d -o -type l \) -name node_modules -prune -print 2>/dev/null
 }
 
+# nm_find_projects <root>  — every package.json below <root>, one dir per line.
+#
+# node_modules and .git are pruned: a dependency's own package.json is not a
+# project of yours. Ordering is lexicographic, so a parent always precedes
+# anything nested inside it — which is what lets callers keep the outermost
+# one and drop workspace packages.
+nm_find_projects() {
+  find -s "$1" \( -name node_modules -o -name .git \) -prune \
+       -o -name package.json -type f -print 2>/dev/null
+}
+
+# nm_project_manager <project dir>  — the manager its lockfile implies, or
+# empty when there is no lockfile to go on.
+nm_project_manager() {
+  if   [ -f "$1/pnpm-lock.yaml" ];    then printf 'pnpm'
+  elif [ -f "$1/yarn.lock" ];         then printf 'yarn'
+  elif [ -f "$1/package-lock.json" ]; then printf 'npm'
+  elif [ -f "$1/bun.lockb" ];         then printf 'bun'
+  fi
+}
+
 # nm_status_color <word>  — sets NM_TC for the leading status column
 nm_status_color() {
   case "$1" in
-    marked|removed)  NM_TC=$NM_GREEN ;;
-    already|skipped) NM_TC=$NM_WHITE ;;
-    failed)          NM_TC=$NM_RED ;;
+    marked|removed|installed) NM_TC=$NM_GREEN ;;
+    already|skipped)          NM_TC=$NM_WHITE ;;
+    failed)                   NM_TC=$NM_RED ;;
     *)               NM_TC='' ;;
   esac
 }

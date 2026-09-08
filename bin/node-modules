@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# node-modules — find, measure, mark and remove node_modules folders.
+#
+# Everything lives in ../node-modules/ — one file per subcommand, plus
+# _-prefixed shared code. router_main (router.sh) works out that folder from
+# this file's own name, so this is the whole executable.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/router.sh"
+
+router_main "$0" "find, measure and clean up node_modules folders" "$@"

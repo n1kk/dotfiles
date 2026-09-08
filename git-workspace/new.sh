@@ -181,10 +181,10 @@ gw_post_cmd() {
 # PATH, so it works however git-workspace was invoked.
 gw_ignore_node_modules() {
   local dest="$1" tool out
-  tool="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../bin" && pwd)/ignore-all-node-modules"
+  tool="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../bin" && pwd)/node-modules"
   [ -x "$tool" ] || return 0
 
-  out=$("$tool" "$dest" 2>&1) || true
+  out=$("$tool" ignore "$dest" 2>&1) || true
   case "$out" in
     *"No node_modules directories found"*) return 0 ;;
   esac

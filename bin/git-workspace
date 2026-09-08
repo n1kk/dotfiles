@@ -6,12 +6,12 @@
 #   my-repo_feature-x/    worktree for branch feature/x
 #
 # Everything lives in ../git-workspace/ — one file per subcommand, plus
-# _-prefixed shared code. router_main (lib.sh) works out that folder from this
+# _-prefixed shared code. router_main (router.sh) works out that folder from this
 # file's own name, so this is the whole executable.
 #
 # On PATH as git-workspace, so "git workspace ..." works too.
 set -u
 
-. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/router.sh"
 
 router_main "$0" "one folder per branch, using git worktrees" "$@"

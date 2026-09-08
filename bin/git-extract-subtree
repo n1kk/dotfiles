@@ -36,6 +36,14 @@ gives the same result but is slower on large histories.
 EOF
 }
 
+# completion: answers --complete for .completion.sh
+if [ "${1:-}" = --complete ]; then
+  # Only argument 2, SUBFOLDER, is guessable: directories that exist in HEAD.
+  # NEW_REPO is a path that does not exist yet, so the shell handles that.
+  [ "${2:-1}" = 2 ] && git ls-tree -d -r --name-only HEAD 2>/dev/null
+  exit 0
+fi
+
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac

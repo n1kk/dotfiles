@@ -25,16 +25,11 @@ _dotfiles_router() {
   local tool=${words[1]:t}
   local -a items
 
-  if (( CURRENT == 2 )); then
-    items=( ${(f)"$(command $tool --complete-commands 2>/dev/null)"} )
-    (( $#items )) || return 1
-    _describe -t commands 'command' items
-    return
-  fi
+  # The tool is asked for the argument it is being asked about, plus what has
+  # been typed so far. Everything else — which argument means what, whether a
+  # subcommand changes the answer — is the tool's business, not the shell's.
+  items=( ${(f)"$(command $tool --complete $(( CURRENT - 1 )) ${words[2,-1]} 2>/dev/null)"} )
 
-  # Everything after the subcommand is positional as far as the tool is
-  # concerned; the tool decides whether it has anything to offer.
-  items=( ${(f)"$(command $tool --complete-args ${words[2]} $(( CURRENT - 2 )) 2>/dev/null)"} )
   if (( $#items )); then
     _describe -t arguments 'argument' items
   else
@@ -42,14 +37,23 @@ _dotfiles_router() {
   fi
 }
 
-# Register every routed tool: an executable in a .dotfiles/bin with a folder of
-# the same name beside it. Same rule the router uses to find its commands, so
-# the two can never drift apart.
+# Register a tool if it can answer --complete. Two ways to qualify, neither of
+# which involves running anything at shell start:
+#
+#   * a folder of the same name beside bin/ — a routed tool, which gets it
+#     from router.sh for free
+#   * a "# completion" line in the file — how a plain tool opts in
 _dotfiles_register_completions() {
   local bin tool
+  local -a marked
   for bin in ${(M)path:#*/.dotfiles/bin}; do
+    # One grep for the whole folder, not one per file: this runs on every
+    # shell start, and a dozen greps cost about 70ms more than one.
+    marked=( ${(f)"$(grep -l '^# completion' $bin/*(N-.) 2>/dev/null)"} )
     for tool in $bin/*(N-*:t); do
-      [[ -d ${bin:h}/$tool ]] && compdef _dotfiles_router $tool
+      if [[ -d ${bin:h}/$tool || ${marked[(Ie)$bin/$tool]} -gt 0 ]]; then
+        compdef _dotfiles_router $tool
+      fi
     done
   done
 }

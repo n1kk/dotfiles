@@ -144,7 +144,20 @@ cmd_list() {
   done
 }
 
+# completion: answers --complete for .completion.sh
 case "${1:-}" in
+  --complete)
+    # 1 = the subcommand, 2 = its argument. save/restore both take a profile.
+    case "${2:-1}" in
+      1) print -l 'save:capture the current login' 'restore:make a profile active' 'list:show saved profiles' ;;
+      2) case "${3:-}" in
+           save|restore)
+             local -a p; p=(${HOME}/.claude-session-*(N/:t))
+             p=(${p:#.claude-session-autobackup})      # not a profile
+             print -l ${p#.claude-session-} ;;
+         esac ;;
+    esac
+    exit 0 ;;
   save)              shift; cmd_save "$@" ;;
   restore)           shift; cmd_restore "$@" ;;
   list|ls)           shift; cmd_list "$@" ;;

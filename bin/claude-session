@@ -327,6 +327,24 @@ EOF
 # dispatch
 # ---------------------------------------------------------------------------
 
+# completion: answers --complete for .completion.sh
+if [ "${1:-}" = --complete ]; then
+  case "${2:-1}" in
+    1) printf 'list:list sessions and their project folders\nmove:re-bind sessions to a moved folder\n' ;;
+    2) if [ "${3:-}" = move ]; then
+         # The OLD path of a move is a folder that has been renamed away, so
+         # the shell has nothing to offer. Read the real path back out of one
+         # transcript per project — the encoded directory name is lossy.
+         find "$(_cc_projects_dir)" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
+           while IFS= read -r d; do
+             f=$(find "$d" -maxdepth 1 -name '*.jsonl' -print -quit 2>/dev/null)
+             [ -n "$f" ] && _cc_extract_cwd "$f"
+           done | grep -v '^$' | sort -u
+       fi ;;
+  esac
+  exit 0
+fi
+
 cmd="${1:-list}"
 [ $# -gt 0 ] && shift
 case "$cmd" in

@@ -1,5 +1,5 @@
 # summary: delete every node_modules to reclaim the space
-# order: 3
+# order: 4
 
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/_common.sh"

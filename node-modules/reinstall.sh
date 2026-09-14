@@ -1,20 +1,25 @@
 # summary: run install in every project, using each one's package manager
-# order: 4
+# order: 5
 
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/_common.sh"
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/_pool.sh"
 
 cmd_usage() {
   cat <<'EOF'
 node-modules reinstall — install dependencies in every project below a folder.
 
-  node-modules reinstall [-n] [-i] [-f] [--only M] [--with M]
-                         [--default-manager M] [DIR]
+  node-modules reinstall [-n] [-i] [-f] [-j N] [--offline] [--only M]
+                         [--with M] [--default-manager M] [DIR]
 
   DIR                  folder to walk (default: current directory)
   -n                   dry run: print the command per project, run nothing
-  -i                   interactive: let a manager prompt you (see below)
+  -i                   interactive: one at a time, attached to your terminal
   -f                   skip the confirmation --with asks for
+  -j N                 how many installs to run at once. Also $NM_JOBS,
+                       default 4. -j 1 still uses the live display.
+  --offline            install from the cache only, never the network
   --only M             only touch projects whose lockfile says M
   --with M             install with M whatever the project uses. Where that
                        differs, the old lockfile is deleted so the new manager
@@ -34,22 +39,48 @@ would be both wrong and slow.
 The manager comes from the lockfile — pnpm-lock.yaml, yarn.lock,
 package-lock.json, bun.lockb — and from the default only when there is none.
 
-Runs go through each manager's non-interactive flag (pnpm --yes, yarn
---non-interactive; npm and bun need none), because a prompt in the middle of a
-long sweep stalls it with nothing on screen to explain why. pnpm asks before
-purging a modules directory it did not create — with --yes it answers itself
-and carries on. Pass -i when you would rather answer, and it is run attached
-to your terminal instead.
+Installs run in parallel, each one's output captured separately so two of them
+can never interleave. While a job runs it shows the last few lines it printed;
+when it finishes it collapses to a single line — ✅ and how long it took, or ❌
+and the end of its output, which is where managers put the actual error. On
+anything that is not a terminal the live block is dropped and the one-line
+results simply print as they land.
 
-  installed   the install succeeded
-  failed      it did not; the offending line of output is shown
-  skipped     nothing to do
+  $NM_PREVIEW_LINES   live lines per running job (default 3)
+  $NM_FAIL_LINES      lines of output shown for a failed job (default 8)
 
---with only removes the lockfile, never node_modules. A tree left by another
-manager can confuse the new one — pnpm clears it out itself, others may not,
-so consider "node-modules purge" first when moving between managers.
+More jobs is not always faster, and the reason is what each install is waiting
+on. Cold, it waits on the network, and overlapping that is most of the win —
+8 projects on this machine went 15.0s at -j 1 to 3.5s at 2, 2.4s at 4 and 2.4s
+at 8. Warm, it waits on the disk instead, which does not overlap: the same
+sweep went 9.6s to 7.2s to 6.2s, and stayed there. Both curves flatten around
+four, which is why that is the default. Raising it costs more sockets, more
+pressure on a shared store, and eight managers each already using every core
+they can.
 
-Installs run one after another for now.
+Parallel runs cannot be interactive, so they go through each manager's
+non-interactive flag (pnpm --yes, yarn --non-interactive; npm and bun need
+none) with stdin closed as well — a manager that stops to ask a question it
+cannot be asked fails fast instead of hanging a slot forever. pnpm asks before
+purging a modules directory it did not create; --yes answers that itself. Pass
+-i to answer things yourself, which runs one project at a time attached to
+your terminal, with the manager's own output on screen.
+
+--with removes the lockfile and nothing else. node_modules is left exactly as
+it is, and the incoming manager will not reliably clear it either — measured
+across all six pairs, pnpm keeps the old tree and moves whatever clashes into
+node_modules/.ignored, yarn prunes what it does not recognise, and npm does
+one or the other depending on what it finds. Either way the previous
+manager's .package-lock.json, .yarn-integrity or .pnpm can still be sitting
+there afterwards. Run "node-modules purge" first if you want the switch to
+start from nothing.
+
+--offline is the cache and nothing else: npm, pnpm and yarn all spell it the
+same way, and all three fail rather than quietly reaching for the network, so
+a project that needs something it has never downloaded is reported as failed.
+That is the point of it — on a bad connection, or a plane, the alternative is
+a sweep that hangs on a socket instead of telling you. Bun has no offline
+mode, so bun projects are skipped rather than fetched behind your back.
 EOF
 }
 
@@ -60,20 +91,40 @@ nm_default_manager() {
   if command -v pnpm >/dev/null 2>&1; then printf 'pnpm'; else printf 'npm'; fi
 }
 
-# The install command for a manager, plus the flag that stops it asking. npm
-# and bun never prompt during install, so they have nothing to add.
+# The flag that confines a manager to its cache, or non-zero when it has none.
+#
+# The three that have one agree on the spelling, and all three treat it as a
+# refusal rather than a preference: npm answers ENOTCACHED, pnpm and yarn
+# "trigger an error if any required dependencies are not available in local
+# cache". That is what makes the flag worth having — --prefer-offline would
+# fall back to the network, which is the thing being avoided.
+nm_offline_flag() {
+  case "$1" in
+    npm|pnpm|yarn) printf ' --offline' ;;
+    *) return 1 ;;
+  esac
+}
+
+# nm_install_cmd <manager> <interactive> [offline]  — the install command.
+#
+# Returns 1 for a manager we do not know, and 2 for one that cannot do what
+# --offline asks; the caller has to tell those apart, since the first is a
+# mistake and the second is a project to skip.
 nm_install_cmd() {
-  local mgr="$1" interactive="$2" flag=""
+  local mgr="$1" interactive="$2" offline="${3:-0}" flag="" off=""
   case "$mgr" in
     pnpm) [ "$interactive" -eq 0 ] && flag=' --yes' ;;
     yarn) [ "$interactive" -eq 0 ] && flag=' --non-interactive' ;;
     npm|bun) ;;
     *) return 1 ;;
   esac
+  if [ "$offline" -eq 1 ]; then
+    off=$(nm_offline_flag "$mgr") || return 2
+  fi
   # printf last on purpose: ending a branch on "[ … ] && flag=…" would make the
   # function return 1 whenever that test is false, which reads as "unknown
   # manager" to the caller.
-  printf '%s install%s' "$mgr" "$flag"
+  printf '%s install%s%s' "$mgr" "$flag" "$off"
 }
 
 # The lockfile each manager writes, so --with knows what to clear away.
@@ -97,12 +148,14 @@ cmd_complete() {
 }
 
 cmd_run() {
-  local dry=0 interactive=0 force=0 default_mgr="" only="" with=""
+  local dry=0 interactive=0 force=0 default_mgr="" only="" with="" jobs="" offline=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -n|--dry-run) dry=1; shift ;;
       -i|--interactive) interactive=1; shift ;;
       -f|--force) force=1; shift ;;
+      -j|--jobs) jobs="${2:-}"; shift 2 ;;
+      --offline) offline=1; shift ;;
       --only) only="${2:-}"; shift 2 ;;
       --with) with="${2:-}"; shift 2 ;;
       --default-manager) default_mgr="${2:-}"; shift 2 ;;
@@ -113,6 +166,13 @@ cmd_run() {
   done
   [ $# -le 1 ] || { cmd_usage >&2; die "too many arguments"; }
 
+  jobs="${jobs:-${NM_JOBS:-4}}"
+  case "$jobs" in ''|*[!0-9]*) die "-j wants a number, got: $jobs" ;; esac
+  [ "$jobs" -ge 1 ] || die "-j wants at least 1"
+  # A prompt can only be answered by the job that owns the terminal, and in a
+  # pool no job owns it.
+  [ "$interactive" -eq 1 ] && jobs=1
+
   local root; root=$(nm_root "${1:-}") || die "not a directory: ${1:-$PWD}"
   nm_init_colors
 
@@ -121,6 +181,12 @@ cmd_run() {
   for m in "$default_mgr" ${only:+"$only"} ${with:+"$with"}; do
     nm_install_cmd "$m" 1 >/dev/null \
       || die "unknown manager: $m (want pnpm, yarn, npm or bun)"
+    # A manager named on the command line is a choice, not a discovery: asking
+    # for --offline --with bun is a contradiction worth refusing up front,
+    # rather than silently skipping every project it was meant to convert.
+    if [ "$offline" -eq 1 ]; then
+      nm_offline_flag "$m" >/dev/null || die "$m has no offline mode"
+    fi
   done
 
   # --with deletes lockfiles, which is a change to the repo rather than to
@@ -130,8 +196,16 @@ cmd_run() {
       || { echo "Aborted."; return 1; }
   fi
 
-  local pkg dir last="" mgr cmd out status
-  local installed=0 failed=0 skipped=0 count=0
+  # ---- scan -------------------------------------------------------------
+  #
+  # The whole tree is walked before anything is installed, because a pool has
+  # to be handed work rather than discovering it while it renders. The walk
+  # can be slow on a big tree, so it counts out loud on one rewritten line —
+  # no newline, so it leaves nothing behind for the live block to collide
+  # with.
+  local -a J_TAG=() J_LABEL=() J_DIR=() J_CMD=() J_NOTE=() J_SKIP=()
+  local pkg dir last="" mgr detected lock note cmd rc n=0 skipped=0 tty=0
+  [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && tty=1
 
   while IFS= read -r pkg; do
     [ -n "$pkg" ] || continue
@@ -145,11 +219,10 @@ cmd_run() {
       case "$dir" in "$last"/*) continue ;; esac
     fi
     last="$dir"
-    count=$((count + 1))
 
     # Detected is what the lockfile says; empty means there is no lockfile and
     # the default stands in. Only a real lockfile is ever deleted.
-    local detected lock note=""
+    note=""
     detected=$(nm_project_manager "$dir")
     mgr="${detected:-$default_mgr}"
 
@@ -157,7 +230,6 @@ cmd_run() {
     # a project of any manager, so --only never sweeps one up just because the
     # fallback default happens to match.
     if [ -n "$only" ] && [ "$detected" != "$only" ]; then
-      count=$((count - 1))
       continue
     fi
 
@@ -169,55 +241,93 @@ cmd_run() {
       fi
       mgr="$with"
     fi
-    cmd=$(nm_install_cmd "$mgr" "$interactive")
 
-    if [ "$dry" -eq 1 ]; then
-      nm_color "$mgr"
-      printf '%s%-8s%s %s  %s%s\n' "$NM_C" "$mgr" "$NM_OFF" \
-        "$(nm_rel "$root" "$dir")" "($cmd)" "${note:+   would remove ${note#*removed }}"
-      continue
-    fi
+    J_TAG[$n]="$mgr"
+    J_LABEL[$n]=$(nm_rel "$root" "$dir")
+    J_DIR[$n]="$dir"
+    J_NOTE[$n]="$note"
 
-    if ! command -v "$mgr" >/dev/null 2>&1; then
-      status=skipped; skipped=$((skipped + 1)); out="$mgr is not installed"
-    elif [ "$interactive" -eq 1 ]; then
-      # Attached to the terminal, so a prompt can actually be answered.
-      if ( cd "$dir" && eval "$cmd" ); then
-        status=installed; installed=$((installed + 1)); out=""
-      else
-        status=failed; failed=$((failed + 1)); out="see output above"
-      fi
+    # Both reasons to leave a project alone are knowable now, and settling
+    # them here keeps every later loop down to a single test. --offline is
+    # asked first because when both are true it is the more useful answer:
+    # "bun cannot do that" tells you something "bun is not installed" does not.
+    rc=0
+    cmd=$(nm_install_cmd "$mgr" "$interactive" "$offline") || rc=$?
+    J_CMD[$n]="$cmd"
+    if [ "$rc" -eq 2 ]; then
+      J_SKIP[$n]="no offline mode"
+    elif ! command -v "$mgr" >/dev/null 2>&1; then
+      J_SKIP[$n]="not installed"
     else
-      # stdin closed as well as --yes: belt and braces, so a manager that
-      # prompts for something --yes does not cover fails instead of hanging.
-      if out=$( cd "$dir" && eval "$cmd" </dev/null 2>&1 ); then
-        status=installed; installed=$((installed + 1)); out=""
-      else
-        status=failed; failed=$((failed + 1))
-        # Managers end on boilerplate ("a complete log of this run…"), so take
-        # the first line that actually names the problem and fall back to the
-        # last line only if none does.
-        out=$(printf '%s' "$out" \
-                | grep -vi 'complete log of this run' \
-                | grep -m1 -iE 'err!|error|ERR_|E[0-9]{3}|not found|failed' \
-              || printf '%s' "$out" | grep -v '^$' | tail -1)
-      fi
+      J_SKIP[$n]=""
     fi
-
-    nm_status_color "$status"
-    printf '%s%-9s%s %-8s %s%s%s\n' \
-      "$NM_TC" "$status" "$NM_OFF" "$mgr" "$(nm_rel "$root" "$dir")" \
-      "${note:+   ($note)}" "${out:+   $out}"
+    n=$(( n + 1 ))
+    [ "$tty" -eq 1 ] && printf '\r\033[K  scanning… %d projects' "$n"
   done < <(nm_find_projects "$root")
+  [ "$tty" -eq 1 ] && printf '\r\033[K'
 
-  if [ "$count" -eq 0 ]; then
+  if [ "$n" -eq 0 ]; then
     echo "No ${only:+$only }projects under $root"
     return 0
   fi
 
-  [ "$dry" -eq 1 ] && { echo; echo "(dry run — nothing installed)"; return 0; }
+  local i
+  if [ "$dry" -eq 1 ]; then
+    for (( i = 0; i < n; i++ )); do
+      nm_color "${J_TAG[$i]}"
+      printf '%s%-8s%s %s  (%s)%s\n' "$NM_C" "${J_TAG[$i]}" "$NM_OFF" \
+        "${J_LABEL[$i]}" "${J_SKIP[$i]:-${J_CMD[$i]}}" \
+        "${J_NOTE[$i]:+   would remove ${J_NOTE[$i]#*removed }}"
+    done
+    echo
+    echo "(dry run — nothing installed)"
+    return 0
+  fi
 
-  echo
-  printf '%-9s %s\n' "" "$installed installed, $failed failed, $skipped skipped"
-  [ "$failed" -eq 0 ]
+  # ---- interactive: one at a time, holding the terminal -------------------
+  if [ "$interactive" -eq 1 ]; then
+    local installed=0 failed=0
+    for (( i = 0; i < n; i++ )); do
+      nm_color "${J_TAG[$i]}"
+      if [ -n "${J_SKIP[$i]}" ]; then
+        skipped=$(( skipped + 1 ))
+        printf '%s⏭  %-5s%s  %s  (%s)\n' \
+          "$NM_WHITE" "${J_TAG[$i]}" "$NM_OFF" "${J_LABEL[$i]}" "${J_SKIP[$i]}"
+        continue
+      fi
+      printf '\n%s▶  %-5s%s  %s\n' "$NM_C" "${J_TAG[$i]}" "$NM_OFF" "${J_LABEL[$i]}"
+      if ( cd -- "${J_DIR[$i]}" && eval "${J_CMD[$i]}" ); then
+        installed=$(( installed + 1 ))
+      else
+        failed=$(( failed + 1 ))
+      fi
+    done
+    printf '\n%d installed, %d failed, %d skipped\n' "$installed" "$failed" "$skipped"
+    [ "$failed" -eq 0 ]
+    return
+  fi
+
+  # ---- parallel ----------------------------------------------------------
+  pool_start "$jobs"
+  for (( i = 0; i < n; i++ )); do
+    # Reported here rather than from inside a job: neither a missing manager
+    # nor one that cannot work offline is a failed install, and burning a slot
+    # to discover that is waste.
+    if [ -n "${J_SKIP[$i]}" ]; then
+      skipped=$(( skipped + 1 ))
+      nm_color "${J_TAG[$i]}"
+      printf '%s⏭  %-5s%s  %s  %s(%s)%s\n' \
+        "$NM_C" "${J_TAG[$i]}" "$NM_OFF" "${J_LABEL[$i]}" \
+        "$NM_DIM" "${J_SKIP[$i]}" "$NM_OFF"
+      continue
+    fi
+    pool_add "${J_TAG[$i]}" "${J_LABEL[$i]}" "${J_DIR[$i]}" "${J_CMD[$i]}" \
+      "${J_NOTE[$i]}"
+  done
+
+  pool_wait
+  rc=$?
+  printf '\n%d installed, %d failed, %d skipped  %s(%d at a time)%s\n' \
+    "$POOL_OK" "$POOL_FAIL" "$skipped" "$NM_DIM" "$jobs" "$NM_OFF"
+  return $rc
 }

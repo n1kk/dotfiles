@@ -3,6 +3,8 @@
 
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/_common.sh"
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/_caches.sh"
 
 cmd_usage() {
   cat <<'EOF'
@@ -26,6 +28,11 @@ silence otherwise looks like a hang.
 The markers cover everything below them, so the search never descends into a
 node_modules it has found. Both live on the directory itself, so deleting and
 recreating it throws them away and needs another run.
+
+The package manager caches are covered as well — see "ignore-system" — since
+they are the same pile of re-downloadable files and no walk of a project tree
+will ever reach them. That pass says nothing when they are already hidden,
+which after the first run is every time.
 EOF
 }
 
@@ -65,6 +72,18 @@ cmd_run() {
     nm_status_color "$status"
     printf '%s%-9s%s %s\n' "$NM_TC" "$status" "$NM_OFF" "$(nm_rel "$root" "$dir")"
   done < <(nm_find "$root")
+
+  # The caches sit outside $root and are not node_modules, so the walk cannot
+  # find them, but they are the same problem and anyone running this wants
+  # them covered. Quiet, so the usual case — already marked from last time —
+  # adds nothing at all to the output.
+  nm_ignore_caches 1 "$tool" ${flags[@]+"${flags[@]}"}
+  marked=$((marked + NM_CACHE_MARKED))
+  failed=$((failed + NM_CACHE_FAILED))
+  # Caches that were already hidden are deliberately left out of the count as
+  # well as the listing. The summary sits directly under the lines it counts,
+  # and "0 marked, 5 already" printed beneath two of them is a discrepancy to
+  # puzzle over rather than information.
 
   if [ "$count" -eq 0 ]; then
     echo "No node_modules under $root"

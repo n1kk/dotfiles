@@ -74,10 +74,11 @@ nm_human() {
 
 # Colours, empty unless stdout is a terminal. Set once, used per row.
 nm_init_colors() {
-  NM_RED='' NM_YELLOW='' NM_BLUE='' NM_WHITE='' NM_GREEN='' NM_OFF=''
+  NM_RED='' NM_YELLOW='' NM_BLUE='' NM_WHITE='' NM_GREEN='' NM_DIM='' NM_OFF=''
   if [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
     NM_RED=$'\033[31m' NM_YELLOW=$'\033[33m' NM_BLUE=$'\033[34m'
-    NM_GREEN=$'\033[32m' NM_WHITE=$'\033[37m' NM_OFF=$'\033[0m'
+    NM_GREEN=$'\033[32m' NM_WHITE=$'\033[37m' NM_DIM=$'\033[2m'
+    NM_OFF=$'\033[0m'
   fi
 }
 

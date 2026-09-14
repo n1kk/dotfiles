@@ -36,12 +36,23 @@ router_commands() {
 
 # router_usage <name> <tagline> <dir>
 router_usage() {
-  local name="$1" tagline="$2" dir="$3" cmd summary
+  local name="$1" tagline="$2" dir="$3" cmd summary rows w=0
+  rows=$(router_commands "$dir")
+
+  # The name column is measured, not fixed: a command as long as
+  # "ignore-system" ran straight into its own summary under a hardcoded width,
+  # and the next long name would have done it again.
+  while IFS="$(printf '\t')" read -r cmd summary; do
+    [ -n "$cmd" ] && [ "${#cmd}" -gt "$w" ] && w=${#cmd}
+  done <<EOF
+$rows
+EOF
+
   printf '%s — %s\n\n  %s <command> [args]\n\nCommands:\n' "$name" "$tagline" "$name"
   while IFS="$(printf '\t')" read -r cmd summary; do
-    [ -n "$cmd" ] && printf '  %-10s %s\n' "$cmd" "$summary"
+    [ -n "$cmd" ] && printf "  %-${w}s  %s\n" "$cmd" "$summary"
   done <<EOF
-$(router_commands "$dir")
+$rows
 EOF
   printf "\nRun '%s <command> --help' for details.\n" "$name"
 }

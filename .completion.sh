@@ -8,7 +8,10 @@
 #   <tool> --complete-args <cmd> <n>      candidates for the nth argument
 #
 # A command file completes its own arguments by defining cmd_complete; one
-# that does not falls through to ordinary file completion.
+# that does not falls through to ordinary file completion. A ":dirs" line in
+# the reply asks for directories as well as whatever else came back — without
+# it, offering flags and offering paths would be an either/or, and a command
+# taking [-n] [DIR] could only ever complete one of the two.
 
 # compinit is not cheap: ~0.2s, or 0.31s the first time when it rebuilds the
 # dump. -C skips the per-directory security audit and reuses the cached dump,
@@ -30,9 +33,18 @@ _dotfiles_router() {
   # subcommand changes the answer — is the tool's business, not the shell's.
   items=( ${(f)"$(command $tool --complete $(( CURRENT - 1 )) ${words[2,-1]} 2>/dev/null)"} )
 
-  if (( $#items )); then
-    _describe -t arguments 'argument' items
-  else
+  # ":dirs" is a request, not a candidate — pull it out before anything is
+  # offered, and narrow the path completion to folders, which is all any of
+  # these take. Located and removed by index: quoting the pattern stops
+  # (Ie) matching at all, and ${items:#…} inside quotes joins the array
+  # before matching, so both of the obvious spellings silently do nothing.
+  local dirs=${items[(Ie):dirs]}
+  (( dirs )) && items[dirs]=()
+
+  (( $#items )) && _describe -t arguments 'argument' items
+  if (( dirs )); then
+    _files -/
+  elif (( ! $#items )); then
     _files
   fi
 }

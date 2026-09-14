@@ -30,6 +30,13 @@ A symlinked node_modules has only the link removed, never what it points at.
 EOF
 }
 
+cmd_complete() {
+  printf -- '%s\n' \
+    '-n:dry run, print what would go and delete nothing' \
+    '-f:skip the confirmation' \
+    ':dirs'
+}
+
 cmd_run() {
   local dry=0 force=0
   while [ $# -gt 0 ]; do

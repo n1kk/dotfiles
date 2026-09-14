@@ -40,6 +40,14 @@ recreates its cache throws them away and needs another run.
 EOF
 }
 
+# No :dirs — the caches are wherever the managers say, so there is no path to
+# hand this command and offering one would only invite the error.
+cmd_complete() {
+  printf -- '%s\n' \
+    '-s:Spotlight marker only, leave backups alone' \
+    '-t:Time Machine exclusion only, no Spotlight marker'
+}
+
 cmd_run() {
   local -a flags=()
   while [ $# -gt 0 ]; do

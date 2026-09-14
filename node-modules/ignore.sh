@@ -36,6 +36,13 @@ which after the first run is every time.
 EOF
 }
 
+cmd_complete() {
+  printf -- '%s\n' \
+    '-s:Spotlight marker only, leave backups alone' \
+    '-t:Time Machine exclusion only, no Spotlight marker' \
+    ':dirs'
+}
+
 cmd_run() {
   local -a flags=()
   while [ $# -gt 0 ]; do

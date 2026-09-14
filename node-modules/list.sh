@@ -38,6 +38,9 @@ above them.
 EOF
 }
 
+# A folder is the only argument, and the only thing it can be.
+cmd_complete() { printf '%s\n' ':dirs'; }
+
 cmd_run() {
   [ $# -le 1 ] || { cmd_usage >&2; die "too many arguments"; }
   local root; root=$(nm_root "${1:-}") || die "not a directory: ${1:-$PWD}"

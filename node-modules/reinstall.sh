@@ -137,14 +137,29 @@ nm_lockfile() {
   esac
 }
 
-# Positional 1 is DIR, which the shell completes better itself. The values
-# after --only/--with/--default-manager are the ones worth offering, and the
-# last word handed over is the one before the cursor.
+# The last word handed over is the one before the cursor, so a flag that takes
+# a value answers for itself and nothing else is offered alongside it.
+# Otherwise: the flags, and a folder for the one positional.
 cmd_complete() {
   local prev="${!#}"
   case "$prev" in
-    --only|--with|--default-manager) printf 'pnpm\nyarn\nnpm\nbun\n' ;;
+    --only|--with|--default-manager)
+      printf '%s\n' pnpm yarn npm bun; return ;;
+    # A count, so there is nothing to look up — but offering the useful ones
+    # beats falling through to filenames, which a number will never be.
+    -j|--jobs)
+      printf '%s\n' '1:one at a time' '2' '4:the default' '8'; return ;;
   esac
+  printf -- '%s\n' \
+    '-n:dry run, print the command per project and run nothing' \
+    '-i:interactive, one project at a time on your terminal' \
+    '-f:skip the confirmation --with asks for' \
+    '-j:how many installs to run at once' \
+    '--offline:install from the cache only, never the network' \
+    '--only:only touch projects whose lockfile says this manager' \
+    '--with:install with this manager whatever the project uses' \
+    '--default-manager:what to use when a project has no lockfile' \
+    ':dirs'
 }
 
 cmd_run() {

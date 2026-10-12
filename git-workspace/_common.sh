@@ -97,16 +97,27 @@ gw_upstream_of() {
 }
 
 # merged | open | gone | local
+#
+# Merged is asked first, of the local branch, because it is a question about
+# where the work ended up and not about the remote. Asking the upstream ref
+# first meant that the moment a host deleted the branch behind a landed PR —
+# which is the normal end of one — the ref lookup failed, "gone" returned
+# early, and mergedness was never tested at all. Every finished worktree then
+# reported gone, and prune, which takes only merged ones by default, found
+# nothing to do.
+#
+# A squash merge still lands here as gone: it rewrites the work into a commit
+# the branch is no ancestor of, so there is nothing left to prove it by. That
+# is what --local is for.
 gw_branch_state() {
   local branch="$1" default="$2" upstream
+  if git merge-base --is-ancestor "refs/heads/$branch" "$default" 2>/dev/null; then
+    printf 'merged'; return
+  fi
   upstream=$(gw_upstream_of "$branch")
   [ -n "$upstream" ] || { printf 'local'; return; }
   git show-ref --verify --quiet "refs/remotes/$upstream" || { printf 'gone'; return; }
-  if git merge-base --is-ancestor "refs/remotes/$upstream" "$default" 2>/dev/null; then
-    printf 'merged'
-  else
-    printf 'open'
-  fi
+  printf 'open'
 }
 
 # gw_remove_worktree <path> <branch> <force>

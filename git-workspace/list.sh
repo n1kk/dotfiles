@@ -12,10 +12,13 @@ git-workspace list — show every worktree and where its branch stands.
 
 Columns: folder, branch, upstream, state. State is one of
 
-  merged   the upstream is merged into the default branch — safe to prune
-  open     the upstream exists and has not been merged yet
-  gone     the branch had an upstream, but it is gone from origin
-  local    never pushed
+  merged   the work is in the default branch — safe to prune, however it got
+           there, and whether or not the remote branch still exists
+  open     pushed, and not in the default branch yet
+  gone     the upstream was deleted and the work is not in the default
+           branch. Either it was abandoned, or it was squash-merged, which
+           leaves nothing behind to tell the two apart
+  local    never pushed, and not in the default branch
 
 Remote state comes from your cached refs, so run "git fetch --prune" first
 if you want it current — or use "git-workspace prune", which fetches itself.

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# iso-to-usb - write an ISO image onto a removable drive with dd
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+Write an ISO image onto a USB drive or SD card. Everything on the drive is lost.
+
+  sudo iso-to-usb FILE.iso
+
+Lists removable and external drives with id, name and size and asks which one
+to use. After you confirm, it unmounts the drive, writes the image to the raw
+device (/dev/rdiskN) with dd and ejects the drive.
+
+It must already run as root. It never calls sudo itself, so you always know
+when you gave it root. sudo resets PATH, so give the full path:
+
+  sudo "$(command -v iso-to-usb)" ~/Downloads/ubuntu.iso
+
+  -h   this help
+EOF
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+[ $# -eq 1 ] || { usage >&2; exit 1; }
+
+iso="$1"
+[ -f "$iso" ] && [ -r "$iso" ] || die "Error: cannot read $iso"
+need diskutil "macOS only"
+[ "$EUID" -eq 0 ] || die "Error: needs root. Run it with sudo yourself:
+  sudo $(printf '%q ' "$0" "$iso")"
+
+# "physical" leaves out disk images, which also count as removable.
+# RemovableMediaOrExternalDevice keeps the built-in SD slot, because diskutil
+# calls it internal, and leaves out the system disk
+disks=() sizes=() labels=()
+for dev in $(diskutil list physical | awk '/^\/dev\/disk/ { print $1 }'); do
+  info=$(diskutil info -plist "$dev")
+  [ "$(plutil -extract RemovableMediaOrExternalDevice raw -o - - <<<"$info")" = true ] || continue
+  name=$(plutil -extract MediaName raw -o - - <<<"$info")
+  bytes=$(plutil -extract TotalSize raw -o - - <<<"$info")
+  disks+=("${dev#/dev/}")
+  sizes+=("$bytes")
+  labels+=("$(awk -v d="${dev#/dev/}" -v n="${name:-unknown}" -v b="$bytes" \
+    'BEGIN { printf "%-8s %-30s %7.1f GB", d, n, b / 1e9 }')")
+done
+[ ${#disks[@]} -gt 0 ] || die "Error: no removable drives found"
+
+echo "Removable drives:"
+for i in "${!disks[@]}"; do printf '  %d) %s\n' $((i + 1)) "${labels[i]}"; done
+read -rp "Drive number: " pick
+[[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le ${#disks[@]} ] \
+  || die "Error: no drive number $pick"
+i=$((pick - 1))
+disk=${disks[i]}
+
+[ "$(stat -f %z "$iso")" -le "${sizes[i]}" ] || die "Error: $iso does not fit on $disk"
+
+echo
+echo "Will erase this drive and write $iso to it:"
+echo "  ${labels[i]}"
+confirm "Continue?" || die "Cancelled"
+
+diskutil unmountDisk "/dev/$disk" || die "Error: cannot unmount /dev/$disk"
+# rdisk skips the buffer cache, so the write is several times faster
+dd if="$iso" of="/dev/r$disk" bs=4m status=progress \
+  || die "Error: dd failed, /dev/$disk is only partly written"
+sync
+
+diskutil eject "/dev/$disk" || echo "Warning: cannot eject /dev/$disk, eject it before you unplug it" >&2
+echo "Done: $iso written to /dev/$disk"

@@ -10,20 +10,15 @@ git-workspace prune — clean up worktrees you are finished with.
 
   git-workspace prune [--local|--all] [-f] [--no-fetch]
 
-By default removes only worktrees whose branch is in the default branch
-already. A deleted remote branch does not stop that being recognised, so the
-usual end of a pull request — merged, branch deleted by the host — prunes
-without any extra flag. Fetches with --prune first so the remote state is
-current.
+By default removes only worktrees whose work is in the default branch already.
+Neither a deleted remote branch nor a squashed or rebased merge stops that
+being recognised, so the usual end of an MR - merged, branch deleted by the
+host - prunes with no extra flag. Fetches with --prune first so the remote
+state is current.
 
-A squash merge is the exception: it rewrites the work into a commit the branch
-is no ancestor of, so nothing is left to prove the work landed and it reports
-"gone" rather than "merged". Those need --local, which cannot tell a squashed
-branch from an abandoned one.
-
-  --local     also remove worktrees whose upstream is gone from origin —
-              squash-merged and abandoned alike — and ones that were never
-              pushed. Merged ones still go too.
+  --local     also remove worktrees whose upstream is gone from origin while
+              their work never landed, and ones that were never pushed.
+              Merged ones still go too.
   --all       remove every worktree, merged or not
   -f          skip the confirmation prompt, and remove even with uncommitted
               changes

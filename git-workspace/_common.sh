@@ -96,26 +96,32 @@ gw_upstream_of() {
   git for-each-ref --format='%(upstream:short)' "refs/heads/$1" 2>/dev/null
 }
 
-# merged | open | gone | local
+# is the branch's work in the default branch already
 #
-# Merged is asked first, of the local branch, because it is a question about
-# where the work ended up and not about the remote. Asking the upstream ref
-# first meant that the moment a host deleted the branch behind a landed PR —
-# which is the normal end of one — the ref lookup failed, "gone" returned
-# early, and mergedness was never tested at all. Every finished worktree then
-# reported gone, and prune, which takes only merged ones by default, found
-# nothing to do.
-#
-# A squash merge still lands here as gone: it rewrites the work into a commit
-# the branch is no ancestor of, so there is nothing left to prove it by. That
-# is what --local is for.
+# asked of the local branch, not of the upstream: a host deletes the branch
+# when an MR lands, so asking the remote first reported every finished
+# worktree as gone and prune skipped the lot
+# the ancestor test is cheap and catches plain merges
+# squash and rebase merges rewrite the commits, so the tip is no ancestor even
+# though the work landed - ask whether merging would change anything instead
+# conflicts come back as rc 1 and count as not merged, same as an old git
+# without --write-tree
+gw_is_merged() {
+  local branch="$1" default="$2" tree
+  git merge-base --is-ancestor "refs/heads/$branch" "$default" 2>/dev/null && return 0
+  tree=$(git merge-tree --write-tree "$default" "refs/heads/$branch" 2>/dev/null) || return 1
+  tree=${tree%%$'\n'*}
+  [ "$tree" = "$(git rev-parse "$default^{tree}" 2>/dev/null)" ]
+}
+
+# never pushed is asked first and wins: a worktree made minutes ago has no
+# commits of its own, so its tip is still the default branch and the merge
+# test would happily call it merged before any work had started
 gw_branch_state() {
   local branch="$1" default="$2" upstream
-  if git merge-base --is-ancestor "refs/heads/$branch" "$default" 2>/dev/null; then
-    printf 'merged'; return
-  fi
   upstream=$(gw_upstream_of "$branch")
   [ -n "$upstream" ] || { printf 'local'; return; }
+  gw_is_merged "$branch" "$default" && { printf 'merged'; return; }
   git show-ref --verify --quiet "refs/remotes/$upstream" || { printf 'gone'; return; }
   printf 'open'
 }
@@ -132,8 +138,16 @@ gw_remove_worktree() {
   # -d refuses unless the branch is merged into HEAD, or fully pushed to its
   # upstream. Either way nothing unreachable is dropped, and a branch that
   # still holds unpushed work simply survives.
-  if [ -n "$branch" ] && git branch -d "$branch" >/dev/null 2>&1; then
-    echo "   also deleted branch $branch (merged or fully pushed)"
+  if [ -n "$branch" ]; then
+    if git branch -d "$branch" >/dev/null 2>&1; then
+      echo "   also deleted branch $branch (merged or fully pushed)"
+    elif gw_is_merged "$branch" "$(gw_default_ref)"; then
+      # -d also refuses a squashed branch, since its tip is no ancestor of
+      # default, so prune would clear the folder and leave the branch for ever
+      # -D is safe here only because merging it was just shown to add nothing
+      git branch -D "$branch" >/dev/null 2>&1 \
+        && echo "   also deleted branch $branch (its work is in the default branch)"
+    fi
   fi
   return 0
 }

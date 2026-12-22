@@ -23,27 +23,39 @@ the branch: a repo at ~/code/my-repo with branch feature/login gives
            The new folder is always placed beside the main repo, whichever
            worktree you run this from.
 
-Once the worktree exists, local files are copied in, dependencies installed
-and the folder opened. Each step is driven by an environment variable, so
-export these from a dotfile (a subcommand runs in its own process, so they
-must be exported, not merely set):
+Once the worktree exists, local files are copied or linked in, dependencies
+installed and the folder opened. Each step is driven by an environment
+variable, so export these from a dotfile (a subcommand runs in its own
+process, so they must be exported, not merely set):
 
   GW_COPY_GLOBS  semicolon-separated globs of files to copy in from the
-                 main repo — the ignored things the app actually needs, like
+                 main repo - the ignored things the app actually needs, like
                  env files. Default: "**/*.local;**/*.local.*"
                  Matched with git's :(glob) pathspec over ignored files, so **
-                 spans directories and dotfiles are matched. Files inside a
-                 wholly-ignored folder are skipped. Set empty to copy nothing.
+                 spans directories, * stays inside one, and dotfiles are
+                 matched. A glob goes into a wholly-ignored folder only when
+                 it names that folder, so "**/*.local" stays out of
+                 node_modules but ".idea/*" reaches an ignored .idea/.
+                 Set empty to copy nothing.
 
-                 Separately, any ignored folder holding a .gitignore of
-                 "**/*" is brought across whole — that marker is what
-                 separates local state worth keeping (generated code, local
-                 config) from rebuildable output like node_modules and build/.
-                 Such a folder is symlinked when the repo's ignore rules also
-                 match a symlink, so edits persist in the main repo and
-                 outlive the branch; otherwise it is copied. Note that a rule
-                 written "<dir>/" matches only a real directory, so writing it
-                 as "<dir>" is what buys you the link.
+  GW_LINK_GLOBS  same as GW_COPY_GLOBS, but each file is symlinked to the
+                 main repo's file, so edits persist there and every worktree
+                 shares them. A file matched by both lists is linked, so you
+                 can copy a folder but link one file in it:
+                   GW_COPY_GLOBS=".vscode/*"
+                   GW_LINK_GLOBS=".vscode/settings.json"
+                 Falls back to a copy when git would show the link as
+                 untracked. Default: nothing.
+
+                 Separately from both lists, any ignored folder holding a
+                 .gitignore of "**/*" is brought across whole - that marker
+                 is what separates local state worth keeping (generated code,
+                 local config) from rebuildable output like node_modules and
+                 build/. Such a folder is symlinked when the repo's ignore
+                 rules also match a symlink, so edits persist in the main
+                 repo and outlive the branch; otherwise it is copied. Note
+                 that a rule written "<dir>/" matches only a real directory,
+                 so writing it as "<dir>" is what buys you the link.
 
   GW_POST_CMD    command to run inside the new worktree. Unset means: work
                  out the package manager from the lockfile and install —
@@ -65,62 +77,97 @@ gw_ignored_dirs() {
   ( cd "$1" && git ls-files -o -i --exclude-standard --directory ) | grep '/$'
 }
 
-# Pass 1 — individual files the app needs but git does not carry: env files,
-# generated config.
+# gw_link_into <main> <dest> <rel>: symlink dest/rel, a file or a folder, to
+# main/rel, so edits land in the main repo and outlive the branch. dest/rel
+# must not exist yet, because ln would put the link inside a folder there
 #
-# Matching is done by git's :(glob) pathspec, not the shell. Shell globbing
-# gets this wrong twice over: ** is inert without `shopt -s globstar` (and
-# /bin/bash is 3.2, which has no globstar at all), and a leading dot is not
-# matched by * without `shopt -s dotglob`, so .env.local would be missed.
-# git's pathspec has gitignore's ** semantics and no dotfile blind spot.
-gw_copy_globs() {
-  local main="$1" dest="$2"
-  local patterns="${GW_COPY_GLOBS-**/*.local;**/*.local.*}"
-  [ -n "$patterns" ] || return 0
+# returns 1 and leaves no link when git would show the link as untracked, so
+# the caller can copy instead. Git sees a symlink as a file: a rule written
+# "<dir>/" ignores the real folder but never a link to it, and git does not
+# follow the link to read the folder's own .gitignore. So instead of guessing
+# from the patterns, make the link and ask git
+gw_link_into() {
+  local main="$1" dest="$2" rel="$3"
+  ln -s "$main/$rel" "$dest/$rel" 2>/dev/null || return 1
+  ( cd "$dest" && git check-ignore -q "$rel" 2>/dev/null ) && return 0
+  # only ever remove the link, never what it points at
+  [ -L "$dest/$rel" ] && rm -f -- "$dest/$rel"
+  return 1
+}
 
-  local ignored_dirs pattern rel d skip
+# ignored files in the main repo that a ";"-separated list of globs matches,
+# one path per line, relative to the repo root
+#
+# matched by git's :(glob) pathspec, not the shell, because shell globbing
+# gets this wrong twice over: ** is inert without `shopt -s globstar` (and
+# /bin/bash is 3.2, which has no globstar at all), and * skips a leading dot
+# without `shopt -s dotglob`, so .env.local would be missed
+#
+# a file inside a wholly-ignored folder is kept only when the glob names that
+# folder before its first wildcard, so "**/*.local" stays out of node_modules,
+# which is ignored for good reason, while ".idea/*" still reaches .idea/
+gw_ignored_files_matching() {
+  local main="$1" globs="$2" ignored_dirs glob named rel d inside entered
   ignored_dirs=$(gw_ignored_dirs "$main")
 
-  while IFS= read -r pattern; do
-    [ -n "$pattern" ] || continue
+  while IFS= read -r glob; do
+    [ -n "$glob" ] || continue
+    # the literal part before the first wildcard, plus "/" so a bare folder
+    # name like ".idea" counts as naming .idea/
+    named="${glob%%[*?[]*}/"
     while IFS= read -r rel; do
       [ -n "$rel" ] || continue
-
-      # Never reach inside a wholly-ignored directory — node_modules and build
-      # caches are ignored for good reason. Pass 2 picks up the ones that do
-      # deserve copying.
-      skip=0
+      # ignored folders nest, so naming any one of those that hold rel is enough
+      inside=0; entered=0
       while IFS= read -r d; do
         [ -n "$d" ] || continue
-        case "$rel" in "$d"*) skip=1; break ;; esac
+        case "$rel" in "$d"*) inside=1 ;; *) continue ;; esac
+        case "$named" in "$d"*) entered=1; break ;; esac
       done <<EOF
 $ignored_dirs
 EOF
-      [ "$skip" -eq 1 ] && continue
-
-      [ -e "$dest/$rel" ] && continue
-      mkdir -p "$dest/$(dirname -- "$rel")"
-      cp -p "$main/$rel" "$dest/$rel" 2>/dev/null \
-        && echo "   copied $rel" \
-        || echo "   ⚠️  could not copy $rel"
-    done < <( cd "$main" && git ls-files -o -i --exclude-standard -- ":(glob)$pattern" )
+      [ "$inside" -eq 1 ] && [ "$entered" -eq 0 ] && continue
+      printf '%s\n' "$rel"
+    done < <( cd "$main" && git ls-files -o -i --exclude-standard -- ":(glob)$glob" )
   done <<EOF
-$(printf '%s' "$patterns" | tr ';' '\n')
+$(printf '%s' "$globs" | tr ';' '\n')
 EOF
 }
 
-# Pass 2 — whole folders that carry their own .gitignore of "**/*". That
-# marker is what distinguishes deliberately self-contained local state
-# (generated code, local config) from output you can rebuild: node_modules and
-# build/ are ignored too, but carry no such file, so they are left behind.
+# gw_bring_files <main> <dest> <copy|link> <globs>: bring the ignored files
+# the globs match into the new worktree, for files the app needs but git does
+# not carry, like env files and local config
+#   copy  the worktree gets its own file, so edits die with the branch
+#   link  gw_link_into, or a copy when git would show the link as untracked
+# a file already in the worktree is left alone, so when both lists match a
+# file, the pass that runs first decides
+gw_bring_files() {
+  local main="$1" dest="$2" mode="$3" globs="$4" rel note
+  [ -n "$globs" ] || return 0
+
+  while IFS= read -r rel; do
+    if [ -e "$dest/$rel" ] || [ -L "$dest/$rel" ]; then continue; fi
+    mkdir -p "$dest/$(dirname -- "$rel")"
+    note=""
+    if [ "$mode" = link ]; then
+      if gw_link_into "$main" "$dest" "$rel"; then
+        echo "   linked $rel (edits persist in the main repo)"
+        continue
+      fi
+      note=" (a symlink here would show as untracked)"
+    fi
+    cp -p "$main/$rel" "$dest/$rel" 2>/dev/null \
+      && echo "   copied $rel$note" \
+      || echo "   ⚠️  could not copy $rel"
+  done < <( gw_ignored_files_matching "$main" "$globs" )
+}
+
+# Whole folders that carry their own .gitignore of "**/*". That marker is
+# what distinguishes deliberately self-contained local state (generated code,
+# local config) from output you can rebuild: node_modules and build/ are
+# ignored too, but carry no such file, so they are left behind.
 #
-# A symlink is preferred: edits then land in the main repo and outlive the
-# branch, instead of dying with the worktree. It is only safe when the repo's
-# own ignore rules match the link itself — git sees a symlink as a file, so a
-# rule written "<dir>/" matches the real folder but never the link, and the
-# link's inner .gitignore is unreachable because git refuses to follow it.
-# Instead of guessing at the pattern, make the link and ask git; if it would
-# show up as untracked, fall back to copying.
+# Linked by gw_link_into when git allows it, otherwise copied.
 gw_share_ignored_dirs() {
   local main="$1" dest="$2" d
   while IFS= read -r d; do
@@ -134,14 +181,11 @@ gw_share_ignored_dirs() {
     fi
     mkdir -p "$(dirname -- "$dest/$d")"
 
-    if ln -s "$main/$d" "$dest/$d" 2>/dev/null \
-       && ( cd "$dest" && git check-ignore -q "$d" 2>/dev/null ); then
+    if gw_link_into "$main" "$dest" "$d"; then
       echo "   linked $d/ → $main/$d (edits persist in the main repo)"
       continue
     fi
 
-    # Only ever remove the link, never what it points at.
-    [ -L "$dest/$d" ] && rm -f -- "$dest/$d"
     cp -R -p "$main/$d" "$dest/$d" 2>/dev/null \
       && echo "   copied $d/ (a symlink here would show as untracked)" \
       || echo "   ⚠️  could not copy $d/"
@@ -241,7 +285,9 @@ cmd_run() {
   fi
 
   gw_share_ignored_dirs "$main" "$path"
-  gw_copy_globs "$main" "$path"
+  # link before copy, so a file that both lists match is linked
+  gw_bring_files "$main" "$path" link "${GW_LINK_GLOBS-}"
+  gw_bring_files "$main" "$path" copy "${GW_COPY_GLOBS-**/*.local;**/*.local.*}"
   gw_post_cmd "$path"
   gw_ignore_node_modules "$path"
   gw_open_editor "$path"

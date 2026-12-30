@@ -1,0 +1,2 @@
+# symlink to ~/.zshrc, kept out of git because it is specific to one machine
+/_zshrc

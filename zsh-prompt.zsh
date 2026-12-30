@@ -1,4 +1,6 @@
 zmodload zsh/datetime     # $EPOCHREALTIME: float seconds, and no fork per prompt
+zmodload zsh/net/socket   # zsocket, for p_ssh_agent
+zmodload zsh/system       # sysread, for p_ssh_agent
 typeset -F SECONDS        # sub-second $SECONDS. Counts from shell start no matter
                           # where this runs, so the first prompt can report real
                           # startup - including .zshenv and everything in .zshrc
@@ -44,6 +46,7 @@ P_NPM_SYMBOL=" "
 P_PNPM_SYMBOL=" "
 P_YARN_SYMBOL=" "
 P_SSH_AGENT_SYMBOL=" "
+P_SSH_AGENT_COLOR="yellow"
 P_TIME_TOOK_SYMBOL="󱦟 " # 󱦠 󰔛 󱦟
 # P_TIME_TOOK_SYMBOL="" # 󱦠 󰔛 󱦟
 P_TIME_TOOK_COLOR="242"    # grey; 8 or 240-245 depending on how dim you want it
@@ -70,7 +73,6 @@ zstyle ':vcs_info:git:*' stagedstr "%F{${P_GIT_STAGED_FILES_COLOR}}${P_GIT_STAGE
 zstyle ':vcs_info:git:*' unstagedstr "%F{${P_GIT_UNSTAGED_FILES_COLOR}}${P_GIT_UNSTAGED_FILES_SYMBOL}%f"
 zstyle ':vcs_info:git:*' formats "%F{${P_GIT_BRANCH_COLOR}}${P_GIT_BRANCH_SYMBOL}%b %f%c%u%m"
 zstyle ':vcs_info:git*+set-message:*' hooks git-untracked
-zstyle ':vcs_info:git*+set-message:*' hooks git-ssh-agent
 zstyle ':vcs_info:git:*' actionformats "%F{${P_GIT_BRANCH_COLOR}}${P_GIT_BRANCH_SYMBOL}%b%f %F{red}|%a%f %c%u" "%F{yellow}%m%f"
 
 +vi-git-untracked() {
@@ -78,14 +80,6 @@ zstyle ':vcs_info:git:*' actionformats "%F{${P_GIT_BRANCH_COLOR}}${P_GIT_BRANCH_
      git status --porcelain | grep -m 1 '^??' &>/dev/null
   then
     hook_com[misc]="%F{${P_GIT_UNTRACKED_FILES_COLOR}}${P_GIT_UNTRACKED_FILES_SYMBOL}%f"
-  fi
-}
-
-+vi-git-ssh-agent() {
-  if [ -z "${SSH_AGENT_PID}" ] ; then
-    echo "no auth" > /dev/null
-  else 
-    hook_com[misc]="%F{yellow}${P_SSH_AGENT_SYMBOL}%f"
   fi
 }
 
@@ -114,6 +108,8 @@ p_precmd() {
   # Must come before P_INPUT_CHAR, which embeds P_SUBPATH — computing it after
   # would leave the input line one directory behind.
   p_git_worktree                          # sets P_GIT_WT and P_GIT_ROOT
+  P_SSH_AGENT=""
+  [[ -n $P_GIT_ROOT ]] && p_ssh_agent
   P_SUBPATH=""
   if [[ $P_GIT_SUBNAV -ne 0 && -n $P_GIT_ROOT ]]; then
     local root_disp=${P_GIT_ROOT/#${HOME:A}/\~}
@@ -168,7 +164,7 @@ p_precmd() {
   # itself. Nothing to do in single-line mode, where SEP is empty, or when
   # there is no git/stack half to keep behind.
   local mid_path="${P_USER}${P_HOST} ${P_PATH}"
-  local mid_info="${P_GIT_WT}${vcs_info_msg_0_}${P_JS}"
+  local mid_info="${P_GIT_WT}${P_SSH_AGENT}${vcs_info_msg_0_}${P_JS}"
   P_MID="${mid_path} ${mid_info}"
   if [[ -n "$SEP" && $P_WRAP -ne 0 && -n "$mid_info" ]]; then
     # Each fallback is tested numerically, not with :- , because COLUMNS is
@@ -271,6 +267,28 @@ p_git_worktree() {
     [[ $dir == / ]] && return 0
     dir=${dir:h}
   done
+}
+
+# Sets P_SSH_AGENT to the key icon when the ssh-agent git would use here holds
+# at least one key: the private one from git-auth, or else the shared one.
+# A running agent is not enough, because macOS always runs one, empty or not.
+# Talks to the agent socket directly because it runs on every prompt: 0.1ms,
+# against 5.6ms to fork "ssh-add -l".
+#   request   length 1 (4 bytes), type 11 "list keys"
+#   reply     length (4 bytes), type 12 "key list", key count (4 bytes), keys
+p_ssh_agent() {
+  setopt local_options no_multibyte       # so string indexes count bytes
+  local REPLY agent_reply agent_sock=$SSH_AUTH_SOCK
+  [[ -S $git_auth_sock ]] && agent_sock=$git_auth_sock
+  [[ -S $agent_sock ]] || return 0
+  zsocket $agent_sock 2>/dev/null || return 0
+  local -i agent_fd=$REPLY
+  print -nu $agent_fd '\0\0\0\x01\x0b'
+  sysread -t 0.2 -i $agent_fd agent_reply # gives up on a stuck agent
+  exec {agent_fd}>&-
+  if [[ $agent_reply[5] == $'\x0c' && $agent_reply[6,9] != $'\0\0\0\0' ]]; then
+    P_SSH_AGENT="%F{${P_SSH_AGENT_COLOR}}${P_SSH_AGENT_SYMBOL}%f"
+  fi
 }
 
 p_time_took_start() {

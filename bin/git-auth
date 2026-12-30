@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# git-auth - unlock the ssh key this repo uses.
+#
+# Run through the git-auth function in .git-auth.sh, which starts the agent and
+# passes its socket in $GIT_AUTH_SOCK.
+set -u
+
+. "$(cd -- "$(dirname -- "$0")/.." && pwd)/lib.sh"
+
+usage() {
+  cat <<'EOF'
+git-auth - unlock the ssh key this repo uses, for git in this terminal only.
+
+  git-auth        find the key and add it, asking for its passphrase
+                  "git auth" does the same
+  git-auth -h     this help
+
+How the key is found:
+
+  1. git names the remote URL: the current branch's remote, or the default one
+  2. ssh names the keys for that host, from ~/.ssh/config and from the ssh
+     command git would run ($GIT_SSH_COMMAND or core.sshCommand)
+  3. the first of those keys that exists on disk is added
+
+Nothing is sent to the remote. A key that is already loaded is left alone.
+
+The key goes into a private agent that only git typed in this terminal is told
+about. Scripts, other programs and other terminals keep the agent they had.
+Whatever git itself starts, such as hooks, can use the key while git runs.
+
+The key is locked again when the terminal closes, or on "exec zsh".
+
+This is not a barrier against malware: a program running as your user can
+search for the agent's socket and use it.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[ $# -eq 0 ] || { usage >&2; die "unexpected argument: $1"; }
+
+# without this check the key would go to the agent all terminals share
+[ -n "${GIT_AUTH_SOCK:-}" ] || die "Error: run git-auth from a zsh terminal that has loaded .git-auth.sh"
+export SSH_AUTH_SOCK=$GIT_AUTH_SOCK
+
+need git
+need ssh
+need ssh-add
+
+# prints the remote's host in a form ssh accepts as its destination
+ssh_destination() {
+  local url=$1 rest
+  case "$url" in
+    ssh://*|git+ssh://*|ssh+git://*)
+      rest=${url#*://}
+      printf 'ssh://%s' "${rest%%/*}"
+      ;;
+    *://*) return 1 ;;
+    *:*)
+      rest=${url%%:*}
+      # a slash before the first colon makes it a local path, by git's own rule
+      case "$rest" in */*) return 1 ;; esac
+      printf '%s' "$rest"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# prints the first key file ssh would offer to <destination>
+repo_key() {
+  local destination=$1 ssh_command name value
+  ssh_command=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand)}
+  # through sh because git runs this setting as a shell command line
+  # -G prints the resolved config instead of connecting
+  # -T avoids a warning about stdin not being a terminal
+  while read -r name value; do
+    [ "$name" = identityfile ] || continue
+    case "$value" in "~/"*) value=$HOME/${value#??} ;; esac
+    [ -f "$value" ] && { printf '%s' "$value"; return 0; }
+  done < <(sh -c "${ssh_command:-ssh} -T -G \"\$@\"" ssh -- "$destination" </dev/null)
+  return 1
+}
+
+key_is_loaded() {
+  local fingerprint
+  fingerprint=$(ssh-keygen -lf "$1" 2>/dev/null | awk '{ print $2 }')
+  [ -n "$fingerprint" ] && ssh-add -l 2>/dev/null | grep -qF -- " $fingerprint "
+}
+
+git rev-parse --git-dir >/dev/null 2>&1 || die "Error: not inside a git repo"
+url=$(git ls-remote --get-url 2>/dev/null) || die "Error: this repo has no remote, so there is no key to look up"
+destination=$(ssh_destination "$url") || die "Error: the remote does not use ssh: $url"
+
+key=$(repo_key "$destination") || die "Error: no ssh key on disk for $destination"
+
+if key_is_loaded "$key"; then
+  echo "already unlocked: $key ($destination)"
+  exit 0
+fi
+
+echo "unlocking $key ($destination)"
+ssh-add "$key"
